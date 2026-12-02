@@ -3,7 +3,8 @@
 Options (yfinance / Yahoo), for the S&P 500 (SPX), Nasdaq-100 (NDX), Russell 2000
 (RUT) and Dow (DJX, which is 1/100 of the Dow):
 
-  * about a dozen expiries, from the next few days out to two years
+  * every expiry Yahoo lists (up to MAX_EXPIRIES), from tomorrow out to the
+    longest-dated LEAPS: about 50 for the S&P 500, 40 for the Nasdaq-100
   * implied volatility worked out here from each option's bid/ask midpoint
     (Black-76 on the forward that put-call parity implies), because Yahoo's own
     figure is unreliable for index options
@@ -12,7 +13,9 @@ Options (yfinance / Yahoo), for the S&P 500 (SPX), Nasdaq-100 (NDX), Russell 200
   * 30-day at-the-money IV, the put skew (95% vs 105% strikes), the smile at about
     30 days, put/call ratios, and max pain plus open interest by strike for the
     busiest expiry in the next two months
-  * a slice of the chain around the money for three expiries
+  * a slice of the chain around the money for every expiry, saved per index
+    in its own row ('option_chains_SPX' …) so the page only loads the chains
+    for the index you're looking at
   * a running history of the headline numbers, one point per run
 
 Variance swaps: the fair strike of a 30-day variance swap on an index is, in
@@ -21,8 +24,8 @@ S&P 500, VXN Nasdaq-100, RVX Russell 2000, VXD Dow). Their history comes from
 CBOE's daily CSVs (keyless), and realized volatility from the index closes, so the
 page can show what each 30-day swap actually paid.
 
-Saved as two rows of market_indicators: 'index_options' and 'index_vol'. No
-migration beyond migration_indicators.sql.
+Saved as rows of market_indicators: 'index_options', 'index_vol' and one
+'option_chains_<index>' per index. No migration beyond migration_indicators.sql.
 
 Bid and ask go to zero once the market closes, so run this while it's open; the
 workflow runs at 19:40 UTC on weekdays.
@@ -55,9 +58,8 @@ INDICES = [
     ("RUT", "^RUT", "^RUT", "Russell 2000", "RVX"),
     ("DJX", "^DJX", "^DJI", "Dow Jones (DJX)", "VXD"),
 ]
-# Days to expiry we want a chain for; the nearest listed expiry to each is used.
-TARGET_DTE = [1, 2, 7, 14, 30, 45, 60, 91, 122, 182, 273, 365, 547, 730]
-CHAIN_ROWS = 40          # strikes kept around the money in each chain slice
+MAX_EXPIRIES = 70        # expiries read per index, nearest first (SPX lists about 50)
+CHAIN_ROWS = 50          # strikes kept around the money in each chain slice
 HISTORY_KEEP = 520       # runs of headline numbers kept per index
 VOL_SERIES = ["VIX", "VXN", "RVX", "VXD", "VIX9D", "VIX3M", "VIX6M", "VIX1Y", "SKEW", "VVIX"]
 CBOE_CSV = "https://cdn.cboe.com/api/global/us_indices/daily_prices/{t}_History.csv"
@@ -146,16 +148,16 @@ def expiry_time(exp):
 
 
 def pick_expiries(exps, today):
-    dtes = [(e, (dt.date.fromisoformat(e) - today).days) for e in exps]
-    dtes = [x for x in dtes if x[1] >= 1]
-    chosen = []
-    for t in TARGET_DTE:
-        if not dtes:
-            break
-        e, d = min(dtes, key=lambda x: abs(x[1] - t))
-        if abs(d - t) <= max(3, t * 0.3) and e not in chosen:
-            chosen.append(e)
-    return sorted(chosen)
+    """Every listed expiry from tomorrow on, nearest first, up to MAX_EXPIRIES."""
+    out = []
+    for e in exps:
+        try:
+            d = (dt.date.fromisoformat(e) - today).days
+        except ValueError:
+            continue
+        if d >= 1:
+            out.append((d, e))
+    return [e for _d, e in sorted(out)[:MAX_EXPIRIES]]
 
 
 def analyse_expiry(chain, exp, spot, r, now):
@@ -285,7 +287,8 @@ def one_index(key, osym, name, r, now):
                       "max_pain": e["max_pain"], "F": fnum(e["F"], 2)} for e in ex],
         "smile": {"d": m30["d"], "dte": m30["dte"], "pts": smile},
         "oi": {"d": busiest["d"], "dte": busiest["dte"], "max_pain": busiest["max_pain"], "rows": oi_rows},
-        "chains": [chain_slice(e) for e in picks],
+        "chains": [chain_slice(e) for e in picks],     # three, for pages that predate the per-index rows
+        "_all_chains": [chain_slice(e) for e in ex],
     }
 
 
@@ -377,6 +380,11 @@ def main():
         if not res:
             log(f"  {key}: nothing usable — keeping the last run's numbers.")
             continue
+        all_chains = res.pop("_all_chains")
+        save(db, {"name": f"option_chains_{key}", "score": len(all_chains), "rating": f"{key} option chains",
+                  "as_of": now.isoformat(), "updated_at": now_iso(),
+                  "extra": {"key": key, "spot": res["spot"], "chains": all_chains}})
+        log(f"  {key}: saved {len(all_chains)} chains")
         indices[key] = res
         h = [x for x in hist.get(key, []) if x.get("d") != today]
         h.append({"d": today, "spot": res["spot"], "atm30": res["atm30"], "skew30": res["skew30"],
