@@ -3,6 +3,8 @@ name: Update rates
 # Repo rates (SOFR, TGCR, BGCR), fed funds, the Fed's target range, interest on
 # reserves, the reverse repo and standing repo facilities, and the discount window
 # rate, for Public > Rates. From the New York Fed and FRED, no API key.
+# Also mortgage rates (FRED's daily Optimal Blue series, with Freddie Mac's weekly
+# survey as the backup) and CLO ETFs (Yahoo Finance via yfinance).
 #
 # Saves into market_indicators, so migration_indicators.sql (which Fear & Greed
 # already needed) is the only setup.
@@ -35,5 +37,5 @@ jobs:
           cache: pip
           cache-dependency-path: scripts/requirements.txt
       - run: pip install -r scripts/requirements.txt
-      - name: NY Fed and FRED rates
+      - name: NY Fed, FRED, Freddie Mac and CLO rates
         run: python scripts/update_rates.py --years ${{ inputs.years || '2' }}
