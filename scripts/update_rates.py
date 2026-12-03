@@ -1,5 +1,5 @@
 """Money-market and Fed rates for the Rates tab under Public: the repo rates,
-the Fed's corridor around them, and the discount window.
+the Fed's corridor around them, the discount window, mortgage rates and CLOs.
 
 Everything is keyless:
 
@@ -12,6 +12,15 @@ Everything is keyless:
             reserve balances (IORB). FRED's CSV download can time out from CI,
             so both fall back to the Fed's rules: primary credit sits at the top
             of the target range, and the reverse repo rate at the bottom.
+            Also Optimal Blue's daily mortgage rate indices (30-year and 15-year
+            conforming, jumbo, FHA, VA), skipped when FRED is unreachable.
+  Freddie   freddiemac.com — the weekly Primary Mortgage Market Survey (30-year
+  Mac       and 15-year fixed), the mortgage rate most people quote.
+  Yahoo     CLO ETFs through yfinance: AAA funds (JAAA, CLOA, PAAA) and BBB-B
+            funds (JBBB, CLOZ). Price, distributions, and the yield they pay now
+            (the last three monthly payouts, annualised, over the price).
+
+Whatever fails is left out (or kept from the last run) and the rest still saves.
 
 Saved as one row of market_indicators (name 'money_rates'), so no migration is
 needed beyond migration_indicators.sql, which Fear & Greed already uses.
@@ -34,6 +43,25 @@ from common import Supabase, log, now_iso
 _UA = "astaroth-terminal/1.0 (+https://github.com)"
 NYFED = "https://markets.newyorkfed.org/api"
 FRED_CSV = "https://fred.stlouisfed.org/graph/fredgraph.csv"
+PMMS_CSV = "https://www.freddiemac.com/pmms/docs/PMMS_history.csv"
+
+# Daily mortgage rates on FRED (Optimal Blue Mortgage Market Indices): key, series
+MORT_FRED = [
+    ("M30", "OBMMIC30YF"),        # 30-year fixed, conforming
+    ("M15", "OBMMIC15YF"),        # 15-year fixed, conforming
+    ("MJUMBO", "OBMMIJUMBO30YF"), # 30-year fixed, jumbo
+    ("MFHA", "OBMMIFHA30YF"),     # 30-year fixed, FHA
+    ("MVA", "OBMMIVA30YF"),       # 30-year fixed, VA
+]
+
+# CLO ETFs: ticker, name, the tranches they hold
+CLO_ETFS = [
+    ("JAAA", "Janus Henderson AAA CLO ETF", "AAA"),
+    ("CLOA", "iShares AAA CLO Active ETF", "AAA"),
+    ("PAAA", "PGIM AAA CLO ETF", "AAA"),
+    ("JBBB", "Janus Henderson B-BBB CLO ETF", "BBB-B"),
+    ("CLOZ", "Eldridge BBB-B CLO ETF", "BBB-B"),
+]
 
 # NY Fed reference rates: key, path
 REF_RATES = [
@@ -133,6 +161,96 @@ def fred(series_id, start):
     return out
 
 
+def pmms(start):
+    """Freddie Mac's weekly survey: {'PMMS30': [(date, v)], 'PMMS15': [...]}, oldest first."""
+    try:
+        r = requests.get(PMMS_CSV, headers={"User-Agent": _UA}, timeout=60)
+    except requests.RequestException as e:
+        log(f"  Freddie Mac: {e.__class__.__name__}")
+        return {}
+    if r.status_code != 200 or "," not in r.text:
+        log(f"  Freddie Mac: HTTP {r.status_code}")
+        return {}
+    rows = csv.reader(io.StringIO(r.text))
+    head = [h.strip().lower() for h in next(rows, [])]
+    cols = {k: head.index(c) for k, c in (("PMMS30", "pmms30"), ("PMMS15", "pmms15")) if c in head}
+    out = {k: [] for k in cols}
+    for row in rows:
+        try:
+            m, d, y = (int(x) for x in row[0].strip().split("/"))
+            day = dt.date(y, m, d).isoformat()
+        except (ValueError, IndexError):
+            continue
+        if day < start:
+            continue
+        for k, i in cols.items():
+            try:
+                out[k].append((day, float(row[i].strip())))
+            except (ValueError, IndexError):
+                continue
+    return {k: sorted(v) for k, v in out.items() if v}
+
+
+def clo_funds(start, years):
+    """CLO ETFs from Yahoo: price and yield per day, plus where they stand now."""
+    import yfinance as yf
+
+    out = []
+    for sym, name, tier in CLO_ETFS:
+        try:
+            h = yf.Ticker(sym).history(period=f"{years + 1}y", interval="1d", auto_adjust=False)
+        except Exception as e:  # yfinance raises all sorts
+            log(f"  {sym}: {e.__class__.__name__}")
+            continue
+        if h is None or h.empty or "Close" not in h:
+            log(f"  {sym}: nothing came back")
+            continue
+        h = h.dropna(subset=["Close"])
+        days = [(i.date().isoformat(), float(c)) for i, c in h["Close"].items()]
+        pays = []
+        if "Dividends" in h:
+            pays = [(i.date().isoformat(), float(v)) for i, v in h["Dividends"].items() if v and v > 0]
+        if len(days) < 2:
+            continue
+        # Yield each day: the last three payouts (they pay monthly) annualised, over the price.
+        ps, ys, j = [], [], 0
+        for d, c in days:
+            while j < len(pays) and pays[j][0] <= d:
+                j += 1
+            recent = pays[max(0, j - 3):j]
+            if d < start:
+                continue
+            ps.append([d, round(c, 2)])
+            if recent and c > 0:
+                ys.append([d, round(sum(v for _, v in recent) / len(recent) * 12 / c * 100, 2)])
+        last_d, last_c = days[-1]
+        prev_c = days[-2][1]
+        year_ago = (dt.date.fromisoformat(last_d) - dt.timedelta(days=365)).isoformat()
+        base = next(((d, c) for d, c in days if d >= year_ago), None)
+        paid_year = sum(v for d, v in pays if d > year_ago)
+        tr = None
+        if base and base[0] <= (dt.date.fromisoformat(year_ago) + dt.timedelta(days=10)).isoformat():
+            tr = round(((last_c + sum(v for d, v in pays if d > base[0])) / base[1] - 1) * 100, 2)
+        out.append({"t": sym, "n": name, "tier": tier, "d": last_d, "p": round(last_c, 3),
+                    "ch": round((last_c / prev_c - 1) * 100, 3) if prev_c else None,
+                    "y": ys[-1][1] if ys else None,
+                    "y12": round(paid_year / last_c * 100, 3) if paid_year and last_c else None,
+                    "tr1y": tr, "ps": ps, "ys": ys})
+        log(f"  {sym}: {len(ps)} days, {last_c:.2f}, yield {out[-1]['y']}%.")
+        time.sleep(1)
+    return out
+
+
+def previous(db):
+    """Last run's extra, so a source that fails today doesn't wipe what we had."""
+    try:
+        r = db.s.get(f"{db.url}/market_indicators", params={"name": "eq.money_rates", "select": "extra"}, timeout=30)
+        rows = r.json() if r.status_code == 200 else []
+        return (rows[0].get("extra") or {}) if rows else {}
+    except (requests.RequestException, ValueError, AttributeError):
+        return {}
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--years", type=int, default=2, help="How much history to keep (default 2).")
@@ -195,12 +313,55 @@ def main():
     if "RRP" not in latest and "RANGE" in latest:
         latest["RRP"] = {"d": latest["RANGE"]["d"], "v": latest["RANGE"]["lo"], "use": None}
 
+    # Mortgage rates: daily indices on FRED, and Freddie Mac's weekly survey.
+    for key, sid in MORT_FRED:
+        log(f"{key}: FRED {sid} …")
+        pts = fred(sid, start)
+        if not pts:
+            if key == "M30":
+                log("  FRED isn't answering — skipping the other daily mortgage series.")
+                break
+            continue
+        series[key] = [[d, v] for d, v in pts]
+        latest[key] = {"d": pts[-1][0], "v": pts[-1][1], "src": "FRED"}
+        log(f"  {key}: {len(pts)} days, latest {pts[-1][1]}%.")
+    log("Freddie Mac weekly mortgage survey …")
+    weekly = pmms(start)
+    if not weekly:
+        for key, sid in (("PMMS30", "MORTGAGE30US"), ("PMMS15", "MORTGAGE15US")):
+            pts = fred(sid, start)
+            if pts:
+                weekly[key] = pts
+    for key, pts in weekly.items():
+        series[key] = [[d, v] for d, v in pts]
+        latest[key] = {"d": pts[-1][0], "v": pts[-1][1], "src": "Freddie Mac"}
+        log(f"  {key}: {len(pts)} weeks, latest {pts[-1][1]}%.")
+
+    db = Supabase()
+    old = previous(db)
+    old_series, old_latest = old.get("series") or {}, old.get("latest") or {}
+    for key in [k for k, _ in MORT_FRED] + ["PMMS30", "PMMS15"]:
+        if key not in series and key in old_series and key in old_latest:
+            series[key], latest[key] = old_series[key], old_latest[key]
+            log(f"  {key}: kept from the last run.")
+
+    log("CLO ETFs: Yahoo Finance …")
+    clo = None
+    try:
+        funds = clo_funds(start, args.years)
+        if funds:
+            clo = {"funds": funds, "src": "Yahoo Finance"}
+    except Exception as e:  # never lose the rates over the CLOs
+        log(f"  CLO ETFs failed: {e}")
+    if not clo and old.get("clo"):
+        clo = old["clo"]
+        log("  CLOs: kept from the last run.")
+
     sofr = latest.get("SOFR") or latest.get("EFFR")
-    extra = {"latest": latest, "series": series, "sofr_avg": avg,
-             "source": "Federal Reserve Bank of New York; FRED (St. Louis Fed)"}
+    extra = {"latest": latest, "series": series, "sofr_avg": avg, "clo": clo,
+             "source": "Federal Reserve Bank of New York; FRED (St. Louis Fed); Freddie Mac; Yahoo Finance"}
     row = {"name": "money_rates", "score": sofr["v"], "rating": "SOFR" if "SOFR" in latest else "EFFR",
            "as_of": sofr["d"] + "T12:00:00Z", "extra": extra, "updated_at": now_iso()}
-    db = Supabase()
     r = db.s.post(f"{db.url}/market_indicators?on_conflict=name", json=[row], timeout=60,
                   headers={"Prefer": "resolution=merge-duplicates,return=minimal"})
     if r.status_code >= 300:
