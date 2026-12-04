@@ -18,7 +18,23 @@ Everything is keyless:
   Mac       and 15-year fixed), the mortgage rate most people quote.
   Yahoo     CLO ETFs through yfinance: AAA funds (JAAA, CLOA, PAAA) and BBB-B
             funds (JBBB, CLOZ). Price, distributions, and the yield they pay now
-            (the last three monthly payouts, annualised, over the price).
+            (the last three monthly payouts, annualised, over the price). The
+            same for four agency MBS ETFs (MBB, VMBS, SPMB, JMBS).
+  Janus     janushenderson.com — the full daily holdings of its three CLO ETFs
+  Henderson (AAA, AA-A and B-BBB). Each line is one CLO tranche with its coupon
+            today, par and price; the class in its name (A, B, C, D, E, F) gives
+            its rating, so the tranches themselves can be averaged: the coupon,
+            the spread over SOFR at their last reset, and the price, by rating.
+  SPDR      ssga.com — the daily holdings of SPMB, which tracks the agency MBS
+            index: the to-be-announced (TBA) trades for UMBS and Ginnie Mae
+            30-year and UMBS 15-year at each coupon, so a price per coupon and
+            the current coupon (the coupon that trades at 100), plus how the
+            whole market's pools spread across coupons.
+  FRED      also the Fed's own MBS holdings (WSHOMCB), weekly, and the 10-year
+            Treasury yield (DGS10) that MBS spreads are quoted against.
+
+Today's tranche and TBA figures are appended to a running history each run, so
+those charts grow a day at a time.
 
 Whatever fails is left out (or kept from the last run) and the rest still saves.
 
@@ -31,9 +47,13 @@ needed beyond migration_indicators.sql, which Fear & Greed already uses.
 Needs SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.
 """
 import argparse
+import calendar
 import csv
 import datetime as dt
+import html
 import io
+import re
+import statistics
 import time
 
 import requests
@@ -62,6 +82,16 @@ CLO_ETFS = [
     ("JBBB", "Janus Henderson B-BBB CLO ETF", "BBB-B"),
     ("CLOZ", "Eldridge BBB-B CLO ETF", "BBB-B"),
 ]
+
+# Agency MBS ETFs, for a yield history next to today's TBA prices
+MBS_ETFS = [
+    ("MBB", "iShares MBS ETF", "Agency"),
+    ("VMBS", "Vanguard Mortgage-Backed Securities ETF", "Agency"),
+    ("SPMB", "SPDR Portfolio Mortgage Backed Bond ETF", "Agency"),
+    ("JMBS", "Janus Henderson Mortgage-Backed Securities ETF", "Agency"),
+]
+_BROWSER = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
 
 # NY Fed reference rates: key, path
 REF_RATES = [
@@ -191,12 +221,12 @@ def pmms(start):
     return {k: sorted(v) for k, v in out.items() if v}
 
 
-def clo_funds(start, years):
-    """CLO ETFs from Yahoo: price and yield per day, plus where they stand now."""
+def clo_funds(start, years, etfs=None):
+    """CLO (or MBS) ETFs from Yahoo: price and yield per day, plus where they stand now."""
     import yfinance as yf
 
     out = []
-    for sym, name, tier in CLO_ETFS:
+    for sym, name, tier in (etfs or CLO_ETFS):
         try:
             h = yf.Ticker(sym).history(period=f"{years + 1}y", interval="1d", auto_adjust=False)
         except Exception as e:  # yfinance raises all sorts
@@ -239,6 +269,264 @@ def clo_funds(start, years):
         log(f"  {sym}: {len(ps)} days, {last_c:.2f}, yield {out[-1]['y']}%.")
         time.sleep(1)
     return out
+
+
+# ---------------------------------------------------------------------------
+# CLO tranches themselves, from Janus Henderson's daily full holdings
+# ---------------------------------------------------------------------------
+JH_CLO = [("JAAA", "jaaa-aaa-clo-etf"), ("AA-A", "ja-aa-a-clo-etf"), ("JBBB", "jbbb-b-bbb-clo-etf")]
+JH_URL = "https://www.janushenderson.com/en-us/advisor/product/{slug}/full-holdings/"
+CLO_CLASS = {"A": "AAA", "B": "AA", "C": "A", "D": "BBB", "E": "BB", "F": "B"}
+CLO_ORDER = ["AAA", "AA", "A", "BBB", "BB", "B"]
+_CLO_TAIL = re.compile(r",\s*(\d+(?:\.\d+)?)%,\s*(\d\d)/(\d\d)/(\d\d)\s*$")
+_CLO_TOK = re.compile(r"\s{2,}([A-Z][A-Z0-9]{0,5}(?:-[A-Z0-9]+)?)(?=\s+(?:FLTG|\d)|\s*$)")
+_CLO_FLT = re.compile(r"\bFLTG?\s+\d{2,4}\s+([A-F][A-Z0-9-]*)\s*$")
+
+
+def _cell_num(v):
+    try:
+        return float(str(v).replace("$", "").replace(",", "").strip())
+    except ValueError:
+        return None
+
+
+def _jh_table(text):
+    """Rows of the full-holdings table, and the date it's as of."""
+    a = text.find('id="full_holdings"')
+    if a < 0:
+        return [], None
+    seg = text[a:text.find("</table>", a)]
+    m = re.search(r"As of (\d\d/\d\d/\d{4})", seg)
+    as_of = dt.datetime.strptime(m.group(1), "%m/%d/%Y").date().isoformat() if m else None
+    rows = []
+    for r in re.findall(r"<tr[^>]*>(.*?)</tr>", seg, re.S)[1:]:
+        cs = [html.unescape(re.sub(r"<[^>]+>", "", x)).strip() for x in re.findall(r"<t[hd][^>]*>(.*?)</t[hd]>", r, re.S)]
+        if len(cs) >= 10:
+            rows.append(cs)
+    return rows, as_of
+
+
+def _clo_tranche(cs, fund):
+    """One holdings line as a tranche, or None for anything that isn't a US dollar CLO tranche."""
+    desc, cusip = cs[0], cs[2]
+    tail = _CLO_TAIL.search(desc)
+    if not tail or not cusip[:1].isdigit():          # European deals have CINS codes that start with a letter
+        return None
+    if re.search(r"\bDAC\b|EUROPEAN|\bEURO\b", desc, re.I):
+        return None
+    base = desc[:tail.start()]
+    base = re.split(r"\s\d+(?:\.\d+)?%\s", base)[0]   # 'KKR CLO 35  AR 5.28444% 20-JAN-2038' -> 'KKR CLO 35  AR'
+    m = _CLO_FLT.search(base) or _CLO_TOK.search(base)
+    tok = m.group(1) if m else None
+    if not tok or tok.startswith("FL"):
+        return None
+    if tok.startswith("AB") or tok.startswith("A-B"):
+        rating = {"JAAA": "AAA", "AA-A": "AA"}.get(fund)    # 'AB' is cut short in some names: trust the fund
+    else:
+        rating = CLO_CLASS.get(tok[0])
+    if not rating:
+        return None
+    par, cmv = _cell_num(cs[5]), _cell_num(cs[9])
+    if not par or par <= 0:
+        return None
+    mm, dd, yy = (int(x) for x in tail.group(2, 3, 4))
+    try:
+        mat = dt.date(2000 + yy, mm, dd)
+    except ValueError:
+        return None
+    deal = re.sub(r"\s+(?:LTD\.?|Ltd\.?|LLC|Inc\.?)\s*$", "", base[:m.start()].strip(" ,|")) or base.strip()
+    if deal == deal.upper():
+        deal = " ".join(w if len(w) <= 3 or re.fullmatch(r"[IVXLC]+|.*\d.*", w) else w.capitalize() for w in deal.split())
+    return {"deal": deal[:42], "cls": tok, "rating": rating, "c": float(tail.group(1)), "par": par,
+            "px": round(cmv / par * 100, 3) if cmv else None, "mat": mat, "fund": fund}
+
+
+def _last_reset(mat, today):
+    """The last quarterly coupon date on or before today, on the maturity's day-of-month cycle."""
+    y, m = today.year, today.month
+    for _ in range(5):
+        if (m - mat.month) % 3 == 0:
+            d = dt.date(y, m, min(mat.day, calendar.monthrange(y, m)[1]))
+            if d <= today:
+                return d
+        m -= 1
+        if m == 0:
+            y, m = y - 1, 12
+    return None
+
+
+def _sofr_near(sofr, day):
+    """Overnight SOFR in the days before a coupon fixed (two business days before the reset)."""
+    lo, hi = (day - dt.timedelta(days=8)).isoformat(), (day - dt.timedelta(days=1)).isoformat()
+    vals = [v for d, v in sofr if lo <= d <= hi]
+    if vals:
+        return sum(vals) / len(vals)
+    prior = [v for d, v in sofr if d <= hi]
+    return prior[-1] if prior else None
+
+
+def clo_tranches(sofr):
+    """Every US CLO tranche the three funds hold, averaged by rating."""
+    today = dt.date.today()
+    found, as_of, held = [], None, {}
+    for fund, slug in JH_CLO:
+        try:
+            r = requests.get(JH_URL.format(slug=slug), headers={"User-Agent": _BROWSER}, timeout=60)
+        except requests.RequestException as e:
+            log(f"  {fund}: {e.__class__.__name__}")
+            continue
+        if r.status_code != 200:
+            log(f"  {fund}: HTTP {r.status_code}")
+            continue
+        rows, d = _jh_table(r.text)
+        as_of = max(as_of or "", d or "") or None
+        got = [t for t in (_clo_tranche(cs, fund) for cs in rows) if t]
+        held[fund] = len(got)
+        log(f"  {fund}: {len(rows)} lines, {len(got)} US CLO tranches.")
+        found += got
+        time.sleep(1)
+    if not found:
+        return None
+    for t in found:
+        rs = _last_reset(t["mat"], today)
+        ref = _sofr_near(sofr, rs) if rs else None
+        t["ref"] = ref
+        t["spr"] = round((t["c"] - ref) * 100, 1) if ref is not None else None
+    tiers = []
+    for k in CLO_ORDER:
+        ts = [t for t in found if t["rating"] == k and t["spr"] is not None]
+        if len(ts) < 3:
+            continue
+        # a name that's been cut short can land a tranche in the wrong class: drop what sits far off the rest
+        med = statistics.median(t["spr"] for t in ts)
+        mad = statistics.median(abs(t["spr"] - med) for t in ts) or 1
+        band = max(50, med * .35, mad * 4)
+        ts = [t for t in ts if abs(t["spr"] - med) <= band]
+        par = sum(t["par"] for t in ts)
+        w = lambda f: sum(t[f] * t["par"] for t in ts if t[f] is not None) / (sum(t["par"] for t in ts if t[f] is not None) or 1)
+        sp = sorted(t["spr"] for t in ts)
+        q = lambda p: sp[min(len(sp) - 1, max(0, round(p * (len(sp) - 1))))]
+        top = sorted(ts, key=lambda t: -t["par"])[:8]
+        tiers.append({"k": k, "n": len(ts), "par": round(par / 1e6, 1), "c": round(w("c"), 3), "spr": round(w("spr"), 1),
+                      "med": round(statistics.median(sp), 1), "p10": q(.1), "p90": q(.9), "px": round(w("px"), 3),
+                      "ref": round(w("ref"), 3),
+                      "top": [{"n": t["deal"], "cl": t["cls"], "c": t["c"], "s": t["spr"], "px": t["px"],
+                               "m": t["mat"].isoformat(), "f": t["fund"]} for t in top]})
+        log(f"  {k}: {len(ts)} tranches, coupon {tiers[-1]['c']:.2f}%, SOFR + {tiers[-1]['spr']:.0f} bp, price {tiers[-1]['px']:.2f}.")
+    return {"d": as_of or today.isoformat(), "tiers": tiers, "held": held, "src": "Janus Henderson (JAAA, AA-A and JBBB holdings)"} if tiers else None
+
+
+# ---------------------------------------------------------------------------
+# Agency MBS, from SPMB's daily holdings (it tracks the whole agency MBS index)
+# ---------------------------------------------------------------------------
+SPMB_URL = "https://www.ssga.com/library-content/products/fund-data/etfs/us/holdings-daily-us-en-spmb.xlsx"
+
+
+def _mbs_prog(name, mat, today):
+    n = name.upper()
+    term = 15 if " 15 YR" in n or (mat and (mat - today).days < 365.25 * 17) else 30
+    if n.startswith("GNMA"):
+        return "GNMA30" if term == 30 else None
+    if n.startswith(("FNMA", "FHLMC", "FED HM LN", "UMBS", "FREDDIE", "FANNIE")):
+        return "UMBS30" if term == 30 else "UMBS15"
+    return None
+
+
+def _par_coupon(stack):
+    """The coupon that would trade at 100, between the two coupons either side of par."""
+    pts = sorted((c, p) for c, p, _ in stack if p)
+    for (c0, p0), (c1, p1) in zip(pts, pts[1:]):
+        if p0 <= 100 <= p1 and p1 > p0 and c1 - c0 <= 1.01:
+            return round(c0 + (100 - p0) * (c1 - c0) / (p1 - p0), 3)
+    if len(pts) >= 2:                                   # the top coupon is just under par: run the last step on a little
+        (c0, p0), (c1, p1) = pts[-2], pts[-1]
+        if 98.5 <= p1 < 100 and p1 > p0 and c1 - c0 <= 0.51:
+            x = c1 + (100 - p1) * (c1 - c0) / (p1 - p0)
+            if x - c1 <= 0.25:
+                return round(x, 3)
+    return None
+
+
+def mbs_market():
+    try:
+        import openpyxl
+    except ImportError:
+        log("  openpyxl isn't installed: add 'openpyxl>=3.1' to scripts/requirements.txt.")
+        return None
+    try:
+        r = requests.get(SPMB_URL, headers={"User-Agent": _BROWSER}, timeout=90)
+    except requests.RequestException as e:
+        log(f"  SPMB: {e.__class__.__name__}")
+        return None
+    if r.status_code != 200 or not r.content.startswith(b"PK"):
+        log(f"  SPMB: HTTP {r.status_code}, not a spreadsheet")
+        return None
+    ws = openpyxl.load_workbook(io.BytesIO(r.content), read_only=True, data_only=True).active
+    rows = list(ws.iter_rows(values_only=True))
+    as_of, hi = None, None
+    for i, row in enumerate(rows[:20]):
+        cells = [str(c or "").strip() for c in row]
+        for c in cells:
+            m = re.search(r"As of (\d{1,2}-[A-Za-z]{3}-\d{4})", c)
+            if m:
+                as_of = dt.datetime.strptime(m.group(1), "%d-%b-%Y").date().isoformat()
+        if cells and cells[0] == "Name":
+            hi = i
+            break
+    if hi is None:
+        log("  SPMB: no holdings table in the file")
+        return None
+    head = [str(c or "").strip() for c in rows[hi]]
+    ix = {k: head.index(k) for k in ("Name", "Coupon", "Par Value", "Market Value", "Maturity") if k in head}
+    if len(ix) < 5:
+        log(f"  SPMB: columns changed ({head[:9]})")
+        return None
+    today = dt.date.today()
+    tba, pools = {}, {}
+    for row in rows[hi + 1:]:
+        if not row or not row[ix["Name"]]:
+            continue
+        name = str(row[ix["Name"]])
+        try:
+            c, par, mv = float(row[ix["Coupon"]]), float(row[ix["Par Value"]]), float(row[ix["Market Value"]])
+        except (TypeError, ValueError):
+            continue
+        if par <= 0 or mv <= 0:
+            continue
+        try:
+            mat = dt.datetime.strptime(str(row[ix["Maturity"]]).strip(), "%m/%d/%Y").date()
+        except ValueError:
+            mat = None
+        prog = _mbs_prog(name, mat, today)
+        if not prog:
+            continue
+        book = tba if " TBA " in f" {name.upper()} " else pools if "POOL" in name.upper() else None
+        if book is None:
+            continue
+        a = book.setdefault(prog, {}).setdefault(round(c, 3), [0.0, 0.0])
+        a[0] += par
+        a[1] += mv
+    if not tba:
+        log("  SPMB: no TBA lines")
+        return None
+    out = {"d": as_of or today.isoformat(), "src": "SPDR SPMB daily holdings", "tba": {}, "cc": {}, "pools": {}}
+    for prog, by in tba.items():
+        stack = [[c, round(mv / par * 100, 3), round(par / 1e6, 1)] for c, (par, mv) in sorted(by.items())]
+        out["tba"][prog] = stack
+        out["cc"][prog] = _par_coupon(stack)
+    for prog, by in pools.items():
+        tot = sum(par for par, _ in by.values()) or 1
+        out["pools"][prog] = [[c, round(par / tot * 100, 2), round(mv / par * 100, 2)] for c, (par, mv) in sorted(by.items())]
+        out.setdefault("wac", {})[prog] = round(sum(c * par for c, (par, _) in by.items()) / tot, 3)
+    log("  SPMB: " + ", ".join(f"{p} current coupon {v}%" for p, v in out["cc"].items() if v) + f" (as of {out['d']}).")
+    return out
+
+
+def _hist_add(hist, row, keep_days=800):
+    """Today's row into a running [[date, ...]] history: one row a day, oldest dropped."""
+    hist = [h for h in (hist or []) if h and h[0] != row[0]] + [row]
+    cut = (dt.date.today() - dt.timedelta(days=keep_days)).isoformat()
+    return sorted(h for h in hist if h[0] >= cut)
 
 
 def previous(db):
@@ -357,9 +645,55 @@ def main():
         clo = old["clo"]
         log("  CLOs: kept from the last run.")
 
+    log("CLO tranches: Janus Henderson holdings …")
+    tr = None
+    try:
+        tr = clo_tranches([tuple(p) for p in series.get("SOFR", [])])
+    except Exception as e:
+        log(f"  CLO tranches failed: {e}")
+    if tr:
+        if clo is None:
+            clo = {}
+        clo["tranches"] = tr
+        clo["tr_hist"] = _hist_add((old.get("clo") or {}).get("tr_hist"),
+                                   [tr["d"]] + [next((t["spr"] for t in tr["tiers"] if t["k"] == k), None) for k in CLO_ORDER])
+    elif old.get("clo") and old["clo"].get("tranches"):
+        clo = clo or {}
+        clo["tranches"], clo["tr_hist"] = old["clo"]["tranches"], old["clo"].get("tr_hist")
+        log("  CLO tranches: kept from the last run.")
+
+    log("Agency MBS: SPMB holdings, MBS ETFs, the Fed's holdings …")
+    mbs = None
+    try:
+        mbs = mbs_market()
+    except Exception as e:
+        log(f"  MBS failed: {e}")
+    old_mbs = old.get("mbs") or {}
+    if mbs:
+        mbs["hist"] = _hist_add(old_mbs.get("hist"), [mbs["d"], mbs["cc"].get("UMBS30"), mbs["cc"].get("GNMA30"), mbs["cc"].get("UMBS15")])
+    elif old_mbs.get("tba"):
+        mbs = {k: v for k, v in old_mbs.items() if k not in ("funds", "fed")}
+        log("  MBS: kept from the last run.")
+    else:
+        mbs = {}
+    # the ETFs and the Fed's holdings even when the TBA file is missing
+    try:
+        funds = clo_funds(start, args.years, MBS_ETFS)
+        mbs["funds"] = funds or old_mbs.get("funds") or []
+    except Exception as e:
+        log(f"  MBS ETFs failed: {e}")
+        mbs["funds"] = old_mbs.get("funds") or []
+    fed = fred("WSHOMCB", start)
+    mbs["fed"] = [[d, round(v / 1000, 1)] for d, v in fed] if fed else old_mbs.get("fed") or []
+    ust = fred("DGS10", start)                 # what MBS spreads are quoted against
+    mbs["ust10"] = [[d, v] for d, v in ust] if ust else old_mbs.get("ust10") or []
+    log(f"  Fed MBS holdings: {len(mbs['fed'])} weeks · 10-year Treasury: {len(mbs['ust10'])} days.")
+    if not (mbs.get("tba") or mbs.get("funds")):
+        mbs = None
+
     sofr = latest.get("SOFR") or latest.get("EFFR")
-    extra = {"latest": latest, "series": series, "sofr_avg": avg, "clo": clo,
-             "source": "Federal Reserve Bank of New York; FRED (St. Louis Fed); Freddie Mac; Yahoo Finance"}
+    extra = {"latest": latest, "series": series, "sofr_avg": avg, "clo": clo, "mbs": mbs,
+             "source": "Federal Reserve Bank of New York; FRED (St. Louis Fed); Freddie Mac; Yahoo Finance; Janus Henderson; State Street SPDR"}
     row = {"name": "money_rates", "score": sofr["v"], "rating": "SOFR" if "SOFR" in latest else "EFFR",
            "as_of": sofr["d"] + "T12:00:00Z", "extra": extra, "updated_at": now_iso()}
     r = db.s.post(f"{db.url}/market_indicators?on_conflict=name", json=[row], timeout=60,
