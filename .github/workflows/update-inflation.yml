@@ -1,0 +1,41 @@
+name: Update inflation
+
+# Inflation for each of the 15 countries on Public > Government bonds: consumer
+# prices against a year earlier, month by month, and core inflation (without food
+# and energy) where it's published. From the OECD, with the US also from the BLS.
+# No API key.
+#
+# Countries publish once a month, at different times, so it checks every weekday
+# and saves whatever is newest. Saves into market_indicators, so
+# migration_indicators.sql (which Fear & Greed already needed) is the only setup.
+on:
+  schedule:
+    - cron: "30 15 * * 1-5"      # weekdays 15:30 UTC, after the US release at 8:30 New York time
+  workflow_dispatch:
+    inputs:
+      years:
+        description: "Years of history to keep"
+        default: "6"
+
+concurrency:
+  group: update-inflation
+  cancel-in-progress: true
+
+env:
+  SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+  SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+
+jobs:
+  inflation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: scripts/requirements.txt
+      - run: pip install -r scripts/requirements.txt
+      - name: OECD and BLS inflation
+        run: python scripts/update_inflation.py --years ${{ inputs.years || '6' }}
