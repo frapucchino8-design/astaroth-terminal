@@ -1,0 +1,41 @@
+name: Update Fed
+
+# The Fed's balance sheet day by day for Public > Fed: its securities each week,
+# every outright purchase and sale, daily repo and reverse repo, the Treasury's
+# account at the Fed, total assets, reserves and M2. And the next FOMC decision
+# for the countdown in the top bar, with the odds from fed funds futures.
+# From the New York Fed, the US Treasury, the Federal Reserve Board, FRED and
+# Yahoo Finance. No API key.
+#
+# Twice each weekday: before New York opens (fresh odds for the day) and in the
+# evening, after the Treasury's daily statement and the Fed's operations are out.
+# Saves into market_indicators, so migration_indicators.sql (which Fear & Greed
+# already needed) is the only setup.
+on:
+  schedule:
+    - cron: "30 13 * * 1-5"      # 13:30 UTC, before the New York open
+    - cron: "30 22 * * 1-5"      # 22:30 UTC, after the day's figures are out
+  workflow_dispatch:
+
+concurrency:
+  group: update-fed
+  cancel-in-progress: true
+
+env:
+  SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+  SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+
+jobs:
+  fed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: scripts/requirements.txt
+      - run: pip install -r scripts/requirements.txt
+      - name: Fed balance sheet and FOMC odds
+        run: python scripts/update_fed.py
