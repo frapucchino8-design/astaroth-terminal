@@ -32,6 +32,9 @@ Everything is keyless:
             whole market's pools spread across coupons.
   FRED      also the Fed's own MBS holdings (WSHOMCB), weekly, and the 10-year
             Treasury yield (DGS10) that MBS spreads are quoted against.
+  Issuers   the effective duration of each MBS fund from its own page: iShares
+            (MBB, with its convexity), State Street (SPMB), Janus Henderson
+            (JMBS) and Vanguard (VMBS, monthly). For the rate tester.
 
 Today's tranche and TBA figures are appended to a running history each run, so
 those charts grow a day at a time.
@@ -52,6 +55,7 @@ import csv
 import datetime as dt
 import html
 import io
+import json
 import re
 import statistics
 import time
@@ -89,6 +93,13 @@ MBS_ETFS = [
     ("VMBS", "Vanguard Mortgage-Backed Securities ETF", "Agency"),
     ("SPMB", "SPDR Portfolio Mortgage Backed Bond ETF", "Agency"),
     ("JMBS", "Janus Henderson Mortgage-Backed Securities ETF", "Agency"),
+]
+# Corporate bond ETFs: the big iShares pair, and the SPDR pair whose holdings fill the Corporate bonds page
+CORP_ETFS = [
+    ("LQD", "iShares iBoxx $ Investment Grade Corporate Bond ETF", "IG"),
+    ("HYG", "iShares iBoxx $ High Yield Corporate Bond ETF", "HY"),
+    ("SPBO", "SPDR Portfolio Corporate Bond ETF", "IG"),
+    ("SPHY", "SPDR Portfolio High Yield Bond ETF", "HY"),
 ]
 _BROWSER = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
             "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
@@ -268,6 +279,117 @@ def clo_funds(start, years, etfs=None):
                     "tr1y": tr, "ps": ps, "ys": ys})
         log(f"  {sym}: {len(ps)} days, {last_c:.2f}, yield {out[-1]['y']}%.")
         time.sleep(1)
+    return out
+
+
+def fund_facts(tickers):
+    """What each fund costs, how big it is and when it started, from Yahoo. Missing fields are left out."""
+    import yfinance as yf
+
+    out = {}
+    for sym in tickers:
+        try:
+            info = yf.Ticker(sym).info or {}
+        except Exception as e:  # yfinance raises all sorts
+            log(f"  {sym} facts: {e.__class__.__name__}")
+            continue
+        er = info.get("netExpenseRatio")             # already in percent: 0.2 is 0.20%
+        if er is None and info.get("annualReportExpenseRatio") is not None:
+            er = info["annualReportExpenseRatio"] * 100
+        inc = info.get("fundInceptionDate")
+        f = {"er": round(float(er), 3) if er is not None else None,
+             "aum": round(info["totalAssets"] / 1e9, 3) if info.get("totalAssets") else None,   # billions of dollars
+             "inc": dt.datetime.fromtimestamp(inc, dt.timezone.utc).date().isoformat() if isinstance(inc, (int, float)) and inc > 0 else None,
+             "fam": info.get("fundFamily"), "cat": info.get("category"), "n": info.get("longName")}
+        f = {k: v for k, v in f.items() if v is not None}
+        if f:
+            out[sym] = f
+            log(f"  {sym}: {f.get('er')}% a year, ${f.get('aum')}bn, since {f.get('inc')}.")
+        time.sleep(0.5)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Effective duration of the MBS funds, from each issuer's own page: how far the
+# price moves for a 1% move in rates, allowing for homeowners repaying early.
+# ---------------------------------------------------------------------------
+MBS_DUR_SRC = {
+    "MBB": ("iShares", "https://www.ishares.com/us/products/239465/ishares-mbs-etf"),
+    "SPMB": ("State Street", "https://www.ssga.com/us/en/intermediary/etfs/state-street-spdr-portfolio-mortgage-backed-bond-index-etf-spmb"),
+    "JMBS": ("Janus Henderson", "https://www.janushenderson.com/en-us/advisor/product/jmbs-mortgage-backed-securities-etf/"),
+    "VMBS": ("Vanguard", "https://investor.vanguard.com/vmf/api/VMBS/characteristic"),
+}
+_MON = {m: i for i, m in enumerate(["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"], 1)}
+
+
+def _flat(page):
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html.unescape(page)))
+
+
+def _mdy(mon, day, year):
+    return dt.date(int(year), _MON[mon[:3]], int(day)).isoformat()
+
+
+def _dur_ishares(page):
+    t = _flat(page)
+    m = re.search(r"Effective Duration (\d+(?:\.\d+)?) yrs as of ([A-Z][a-z]{2}) (\d{1,2}), (\d{4})", t)
+    if not m:
+        return None
+    out = {"dur": float(m.group(1)), "dur_d": _mdy(*m.group(2, 3, 4))}
+    c = re.search(r"Convexity (-?\d+(?:\.\d+)?) as of", t)
+    if c:
+        out["cvx"] = float(c.group(1))
+    return out
+
+
+def _dur_ssga(page):
+    t = _flat(page)
+    i = t.find("Fund Characteristics as of")        # the fund's own figures, not its index's
+    if i < 0:
+        return None
+    sec = t[i:t.find("Index Characteristics", i)]
+    m = re.search(r"Option Adjusted Duration\b.*?(\d+(?:\.\d+)?) years", sec)
+    if not m:
+        return None
+    d = re.match(r"Fund Characteristics as of ([A-Z][a-z]{2}) (\d{1,2}) (\d{4})", sec)
+    return {"dur": float(m.group(1)), **({"dur_d": _mdy(*d.groups())} if d else {})}
+
+
+def _dur_jh(page):
+    t = _flat(page)
+    m = re.search(r"Effective Duration \(years\) (\d+(?:\.\d+)?)", t)
+    if not m:
+        return None
+    d = re.search(r"Portfolio Characteristics \(As of (\d\d)/(\d\d)/(\d{4})", t)
+    return {"dur": float(m.group(1)), **({"dur_d": f"{d.group(3)}-{d.group(1)}-{d.group(2)}"} if d else {})}
+
+
+def _dur_vanguard(page):
+    f = json.loads(page)["fixedIncomeCharacteristic"]["fund"]
+    m = re.match(r"(\d+(?:\.\d+)?)", f.get("averageDuration") or "")
+    if not m:
+        return None
+    return {"dur": float(m.group(1)), **({"dur_d": f["averageDurationDate"][:10]} if f.get("averageDurationDate") else {})}
+
+
+def mbs_durations():
+    """Effective duration (and convexity where it's published) of each MBS fund, from its issuer."""
+    read = {"MBB": _dur_ishares, "SPMB": _dur_ssga, "JMBS": _dur_jh, "VMBS": _dur_vanguard}
+    out = {}
+    for sym, (src, url) in MBS_DUR_SRC.items():
+        try:
+            r = requests.get(url, headers={"User-Agent": _BROWSER, "Accept": "text/html,application/json"}, timeout=60)
+            got = read[sym](r.text) if r.status_code == 200 else None
+        except Exception as e:  # a page that changed shape loses only its own fund
+            log(f"  {sym} duration: {e.__class__.__name__}")
+            continue
+        if got and 0 < got["dur"] < 30:
+            got["dur_src"] = src
+            out[sym] = got
+            log(f"  {sym}: effective duration {got['dur']} years" + (f", as of {got['dur_d']}" if got.get("dur_d") else "") + ".")
+        else:
+            log(f"  {sym} duration: not found on the page.")
+        time.sleep(0.5)
     return out
 
 
@@ -522,6 +644,34 @@ def mbs_market():
     return out
 
 
+def align_range(latest, series):
+    """The target range comes with fed funds, which the NY Fed publishes a day late, so the
+    day after a Fed decision it is still the old range while the reverse repo rate (the
+    bottom of the range) and the standing repo rate (the top) already show the new one.
+    When those two are newer and a quarter point apart, they set the range, and the
+    discount window (primary credit, at the top of the range) follows. Without this the
+    page measured the new rates against the old range for a day."""
+    rg, rr, sr = latest.get("RANGE"), latest.get("RRP"), latest.get("SRF")
+    if not rr or not sr or rr.get("v") is None or sr.get("v") is None or abs(sr["v"] - rr["v"] - 0.25) > 0.001:
+        return
+    d = min(rr["d"], sr["d"])
+    if rg and (d <= rg["d"] or (abs(rg["lo"] - rr["v"]) < 0.001 and abs(rg["hi"] - sr["v"]) < 0.001)):
+        return
+
+    def put(key, v):
+        series[key] = [p for p in series.get(key, []) if p[0] < d] + [[d, v]]
+
+    latest["RANGE"] = {"d": d, "lo": rr["v"], "hi": sr["v"], "src": "repo ops"}
+    put("LO", rr["v"])
+    put("HI", sr["v"])
+    dw = latest.get("DW")
+    if dw and dw["d"] < d and abs(dw["v"] - sr["v"]) > 0.001:
+        latest["DW"] = {"d": d, "v": sr["v"], "src": "rule"}
+        put("DW", sr["v"])
+    log(f"  Target range {rr['v']:.2f}-{sr['v']:.2f}% from the repo operations of {d} "
+        f"(fed funds still for {rg['d'] if rg else 'no day'}).")
+
+
 def _hist_add(hist, row, keep_days=800):
     """Today's row into a running [[date, ...]] history: one row a day, oldest dropped."""
     hist = [h for h in (hist or []) if h and h[0] != row[0]] + [row]
@@ -600,6 +750,7 @@ def main():
         log(f"  {key}: {len(pts)} days, latest {pts[-1][1]}% ({src}).")
     if "RRP" not in latest and "RANGE" in latest:
         latest["RRP"] = {"d": latest["RANGE"]["d"], "v": latest["RANGE"]["lo"], "use": None}
+    align_range(latest, series)
 
     # Mortgage rates: daily indices on FRED, and Freddie Mac's weekly survey.
     for key, sid in MORT_FRED:
@@ -691,8 +842,34 @@ def main():
     if not (mbs.get("tba") or mbs.get("funds")):
         mbs = None
 
+    log("Corporate bond ETFs: Yahoo Finance …")
+    try:
+        corp_funds = clo_funds(start, args.years, CORP_ETFS) or old.get("corp_funds") or []
+    except Exception as e:
+        log(f"  Corporate bond ETFs failed: {e}")
+        corp_funds = old.get("corp_funds") or []
+    log("Fund facts: Yahoo Finance …")
+    try:
+        facts = fund_facts([t for t, _, _ in CLO_ETFS + MBS_ETFS + CORP_ETFS])
+    except Exception as e:
+        log(f"  Fund facts failed: {e}")
+        facts = {}
+    fund_info = {**(old.get("fund_info") or {}), **facts}      # keep last run's for any that didn't answer
+    log("MBS fund durations: the issuers' own pages …")
+    try:
+        durs = mbs_durations()
+    except Exception as e:
+        log(f"  MBS durations failed: {e}")
+        durs = {}
+    old_fi = old.get("fund_info") or {}
+    for sym, _, _ in MBS_ETFS:      # a fund whose page didn't answer keeps last run's duration
+        d = durs.get(sym) or {k: v for k, v in (old_fi.get(sym) or {}).items() if k in ("dur", "dur_d", "dur_src", "cvx")}
+        if d:
+            fund_info[sym] = {**(fund_info.get(sym) or {}), **d}
+
     sofr = latest.get("SOFR") or latest.get("EFFR")
     extra = {"latest": latest, "series": series, "sofr_avg": avg, "clo": clo, "mbs": mbs,
+             "corp_funds": corp_funds, "fund_info": fund_info,
              "source": "Federal Reserve Bank of New York; FRED (St. Louis Fed); Freddie Mac; Yahoo Finance; Janus Henderson; State Street SPDR"}
     row = {"name": "money_rates", "score": sofr["v"], "rating": "SOFR" if "SOFR" in latest else "EFFR",
            "as_of": sofr["d"] + "T12:00:00Z", "extra": extra, "updated_at": now_iso()}
