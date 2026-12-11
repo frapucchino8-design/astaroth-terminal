@@ -10,7 +10,7 @@ name: Update rates
 # already needed) is the only setup.
 on:
   schedule:
-    - cron: "45 14 * * 1-5"      # weekdays 14:45 UTC, after the NY Fed publishes SOFR
+    - cron: "45 2,14 * * *"      # every 12 hours: 14:45 UTC, after the NY Fed publishes SOFR, and 02:45 UTC
   workflow_dispatch:
     inputs:
       years:
