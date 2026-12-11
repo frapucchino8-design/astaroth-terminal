@@ -13,7 +13,9 @@ Everything is keyless:
             the Treasury General Account, the government's own account at the Fed.
             Money in it is out of the banking system.
   Fed       federalreserve.gov: the weekly H.4.1 release (total assets, reserve balances,
-            the Treasury's account, currency in circulation) and the FOMC calendar.
+            the Treasury's account, currency in circulation) and the FOMC calendar; and
+            the dot plot of every Summary of Economic Projections since 2021 (Figure 2 of
+            the projection tables: each participant's projected rate, anonymous).
   FRED      the long history of total assets (WALCL), reserve balances (WRESBAL) and the
             M2 money supply (M2SL). FRED can time out from CI; the H.4.1 pages fill in
             the weeks it misses, a few per run, and what was saved before is kept.
@@ -344,6 +346,70 @@ def fomc_calendar():
     return sorted(out, key=lambda m: m["d2"])
 
 
+# ------------------------------------------------------------- dot plot ----
+SEP_PAGE = "https://www.federalreserve.gov/monetarypolicy/fomcprojtabl{}.htm"
+
+
+def sep_dates():
+    """The days of every Summary of Economic Projections the calendar links to, oldest first."""
+    r = get(FOMC_CAL, browser=True)
+    if not r:
+        return []
+    return sorted({f"{d[:4]}-{d[4:6]}-{d[6:]}" for d in re.findall(r"fomcprojtabl(\d{8})\.htm", r.text)})
+
+
+def sep_dots(day):
+    """The dot plot of one SEP: {'d', 'cols': ['2026', …, 'Longer run'], 'dots': [[[rate, count], …] per column]}.
+    From Figure 2 of the projection tables: how many participants put the midpoint of the
+    target range at each level, at the end of each year and over the longer run. The dots are
+    anonymous; the Fed doesn't say whose is whose."""
+    r = get(SEP_PAGE.format(day.replace("-", "")), browser=True)
+    if not r:
+        return None
+    page = r.text
+    i = page.find("Figure 2.")
+    j = page.find("<table", i) if i >= 0 else -1
+    k = page.find("</table>", j) if j >= 0 else -1
+    if k < 0:
+        log(f"  SEP {day}: no Figure 2 table")
+        return None
+    tab = page[j:k]
+    head = re.search(r"<thead>(.*?)</thead>", tab, re.S)
+    cols = [html.unescape(re.sub(r"<[^>]+>", "", c)).strip()
+            for c in re.findall(r"<th[^>]*>(.*?)</th>", head.group(1), re.S)][1:] if head else []
+    if not cols:
+        return None
+    dots = [[] for _ in cols]
+    for row in re.findall(r"<tr[^>]*>(.*?)</tr>", tab.split("</thead>", 1)[-1], re.S):
+        stub = re.search(r"<th[^>]*>(.*?)</th>", row, re.S)
+        rate = num(re.sub(r"<[^>]+>", "", stub.group(1))) if stub else None
+        if rate is None:
+            continue
+        cells = re.findall(r"<td[^>]*>(.*?)</td>", row, re.S)
+        for c, cell in enumerate(cells[:len(cols)]):
+            n = num(html.unescape(re.sub(r"<[^>]+>", "", cell)).strip())
+            if n:
+                dots[c].append([rate, int(n)])
+    dots = [sorted(d, reverse=True) for d in dots]
+    if not any(dots):
+        return None
+    return {"d": day, "cols": cols, "dots": dots}
+
+
+def dot_plots(old, keep=24):
+    """Every SEP's dot plot, newest first. Ones saved before are kept; only new ones are fetched."""
+    have = {p["d"]: p for p in (old or []) if p and p.get("d") and p.get("dots")}
+    for day in sep_dates()[-keep:]:
+        if day in have or day > dt.date.today().isoformat():
+            continue
+        p = sep_dots(day)
+        if p:
+            have[day] = p
+            log(f"  SEP {day}: {sum(n for _, n in p['dots'][0])} participants, columns {', '.join(p['cols'])}")
+        time.sleep(0.5)
+    return sorted(have.values(), key=lambda p: p["d"], reverse=True)[:keep]
+
+
 def zq_price(month_date):
     """The last price of the fed funds future for that month, or None."""
     sym = f"ZQ{MONTH_CODE[month_date.month - 1]}{month_date.year % 100:02d}.CBT"
@@ -519,6 +585,17 @@ def main():
             "source": "Federal Reserve Board (FOMC calendar); Federal Reserve Bank of New York (EFFR); CME 30-day fed funds futures via Yahoo Finance"}
     nxt = next((m for m in meetings if m["d2"] >= today.isoformat()), None)
     log(f"  {len(meetings)} meetings, next {nxt and nxt['d2']}, odds {fomc['odds']}")
+
+    log("Dot plots (Summary of Economic Projections)…")
+    prev_fomc = previous(db, "fomc") if db else {}
+    if a.out and not db:
+        try:
+            prev_fomc = json.load(open(a.out)).get("fomc", {})
+        except (OSError, ValueError):
+            prev_fomc = {}
+    fomc["dots"] = dot_plots(prev_fomc.get("dots"))
+    fomc["source"] += "; Federal Reserve Board (Summary of Economic Projections, Figure 2)"
+    log(f"  {len(fomc['dots'])} releases, newest {fomc['dots'][0]['d'] if fomc['dots'] else None}")
 
     latest = assets[-1] if assets else None
     fed = {"soma": {"cols": SOMA_COLS, "rows": soma}, "ops": ops, "srf": srf, "rrp": rrp, "tga": tga,
