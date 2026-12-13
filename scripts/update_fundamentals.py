@@ -20,6 +20,8 @@ What it writes, per stock (whatever Yahoo has):
               cash_usd_m, cash_pct_assets, ebitda_usd_m
   size/share  market_cap_usd_b, shares_outstanding_m, revenue_ps, fcf_ps
   risk        beta, short_pct_float, high_52w, low_52w
+  about       about: what the company does, in two or three sentences, for the
+              stock page (migration_about.sql)
 
 It runs in slices, oldest-first, and picks up where it stopped:
 
@@ -45,6 +47,7 @@ Needs SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY, like the other scripts.
 """
 import argparse
 import datetime as _dt
+import re
 import time
 
 import requests
@@ -57,7 +60,7 @@ _UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
        "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
 _HOSTS = ("query1.finance.yahoo.com", "query2.finance.yahoo.com")
 MODULES = ("summaryDetail,defaultKeyStatistics,financialData,price,"
-           "incomeStatementHistory,balanceSheetHistory")
+           "incomeStatementHistory,balanceSheetHistory,assetProfile")
 
 # Columns added by each migration. We probe which exist and never write one that
 # doesn't, so a missing migration degrades to "fewer columns", never a failure.
@@ -70,6 +73,7 @@ EXTRA2 = ["roe", "roa", "gross_margin", "operating_margin", "current_ratio",
           "quick_ratio", "debt_to_equity", "forward_pe", "ps", "ev_ebitda",
           "earnings_growth_q", "revenue_growth_q", "ebitda_usd_m",
           "book_value_ps", "short_pct_float"]
+ABOUT = ["about"]      # migration_about.sql
 
 
 # ---------------------------------------------------------------------------
@@ -495,6 +499,79 @@ def build_row(res, currency, ts=None):
 
 
 # ---------------------------------------------------------------------------
+# What the company does: Yahoo's profile text cut down to its core business
+# ---------------------------------------------------------------------------
+_PLACE = (r"(?:the )?(?:United States|U\.S\.|US|North America|South America|Latin America|Americas|Europe|Asia|Africa|"
+          r"Asia[- ]Pacific|Middle East|China|Greater China|Mainland China|Hong Kong|Japan|Canada|Mexico|Brazil|India|"
+          r"United Kingdom|Germany|France|Switzerland|Italy|Spain|Netherlands|Ireland|Israel|Australia|Singapore|"
+          r"Taiwan|South Korea|People's Republic of China)")
+# " in the United States, Canada, Europe, and internationally" → " worldwide"
+_PLACES_INTL = re.compile(r",? (?:primarily |principally |mainly )?(?:in|across|throughout) " + _PLACE + r"(?:[^.;]*?),? and internationally\b")
+_PLACES_LIST = re.compile(r",? (?:in|across|throughout) " + _PLACE + r"(?:, [A-Z][\w.'’-]*(?: (?:of |and |the )?[A-Z][\w.'’-]*)*| ?, the [A-Z][\w ]+?){2,},? and (?:the )?[A-Z][\w'’-]*(?: [A-Z][\w'’-]*)*(?=[.;,])")
+_SUBS = re.compile(r",? (?:together with|through|along with) (?:its|their|the company's) (?:[\w-]+ )?(?:subsidiaries|subsidiary)(?: and affiliates)?,?")
+# a full stop after one of these doesn't end the sentence
+_ABBR = re.compile(r"(?:\b(?:Inc|Corp|Co|Ltd|Cos|Bros|No|St|Dr|Mr|Mrs|Jr|Sr|vs|approx|e\.g|i\.e|etc|plc|Pty|Mt|Ft|Int'l)|\b[A-Z](?:\.[A-Z])*)\.$")
+_SKIP = re.compile(r"(?:founded|incorporated|headquartered|formerly|changed its name|was established|is based in|"
+                   r"was organized|as of (?:january|february|march|april|may|june|july|august|september|october|november|december)|"
+                   r"operates as a subsidiary|is a subsidiary of|initial public offering|filed a voluntary)", re.I)
+_LINES = re.compile(r"\boperates? (?:in|through|via|under)\b[^.]*\bsegments?\b|\bsegments?:", re.I)
+
+# segments split by country, or "X and Other", say nothing about the business
+_BY_PLACE = re.compile(r"\b(?:International|Other|Others|North America|U\.S\.|United States|Domestic|Americas|EMEA|Europe|Corporate)\b")
+
+
+def _sentences(text):
+    out, cur = [], ""
+    for w in text.split(" "):
+        cur = f"{cur} {w}" if cur else w
+        if w.endswith((".", "!", "?")) and not _ABBR.search(cur):
+            out.append(cur)
+            cur = ""
+    if cur:
+        out.append(cur)
+    return out
+
+
+def _cut(s, most):
+    """A sentence that runs on is ended at its last natural break, and says there's more."""
+    if len(s) <= most:
+        return s
+    head = s[:most - 10]
+    at, end = head.rfind(";"), ", and more."
+    if at < most * .45:
+        at = head.rfind(",")
+    if at < most * .45:
+        at, end = head.rfind(" "), "…"
+    head = re.sub(r"(?:[,;:\s]|(?<![-\w])(?:and|or|as well as|such as|including|which|that|the|a|of|for|with|to|in))+$", "", head[:at])
+    return head + end
+
+
+def short_about(text, most=360):
+    """The first sentence (what it makes or does), then its business lines if they fit."""
+    t = re.sub(r"\s+", " ", text or "").strip()
+    if len(t) < 25:
+        return None
+    t = _SUBS.sub("", t)
+    t = _PLACES_INTL.sub(" worldwide", t)
+    t = _PLACES_LIST.sub("", t)
+    keep = [x for x in _sentences(t) if not _SKIP.search(x)]
+    if not keep:
+        return None
+    first = _cut(keep[0], 260)
+    rest = keep[1:]
+    # its segments say the most about where the money comes from; otherwise simply what comes next
+    lines = next((x for x in rest[:4] if _LINES.search(x) and not _BY_PLACE.search(x)), None)
+    rest = [x for x in rest if not _BY_PLACE.search(x) or not _LINES.search(x)]
+    second = lines or (rest[0] if rest else None)
+    if second:
+        room = most - len(first) - 1
+        if room >= 70:
+            second = second if len(second) <= room else _cut(second, room)
+            return f"{first} {second}"
+    return first
+
+
+# ---------------------------------------------------------------------------
 # Which of the optional columns actually exist in this database
 # ---------------------------------------------------------------------------
 def existing_columns(db, candidates):
@@ -569,6 +646,10 @@ def main():
         return
 
     allowed = set(CORE_COLS) | existing_columns(db, EXTRA1 + EXTRA2)
+    with_about = bool(existing_columns(db, ABOUT))
+    if not with_about:
+        log("  The about column isn't in the database yet — run supabase/migration_about.sql "
+            "to save what each company does.")
     missing = (set(EXTRA1) | set(EXTRA2)) - allowed
     if missing:
         have2 = allowed & set(EXTRA2)
@@ -601,6 +682,10 @@ def main():
             skipped += 1
             time.sleep(args.sleep)
             continue
+        if with_about:
+            about = short_about((res.get("assetProfile") or {}).get("longBusinessSummary"))
+            if about:
+                rec["about"] = about
         rec["symbol"] = sym
         rec["region"] = row.get("region") or "US"
         rec["fundamentals_updated_at"] = now_iso()
