@@ -20,6 +20,9 @@ What it writes, per stock (whatever Yahoo has):
               cash_usd_m, cash_pct_assets, ebitda_usd_m
   size/share  market_cap_usd_b, shares_outstanding_m, revenue_ps, fcf_ps
   risk        beta, short_pct_float, high_52w, low_52w
+  short       short_shares_m, short_prior_m, short_ratio (days to cover),
+              short_pct_out, short_date, short_prior_date: US exchanges' twice-monthly
+              short interest, for the stock page (migration_short_interest.sql)
   about       about: what the company does, in two or three sentences, for the
               stock page (migration_about.sql)
 
@@ -74,6 +77,8 @@ EXTRA2 = ["roe", "roa", "gross_margin", "operating_margin", "current_ratio",
           "earnings_growth_q", "revenue_growth_q", "ebitda_usd_m",
           "book_value_ps", "short_pct_float"]
 ABOUT = ["about"]      # migration_about.sql
+SHORT = ["short_shares_m", "short_prior_m", "short_ratio", "short_pct_out",
+         "short_date", "short_prior_date"]      # migration_short_interest.sql
 
 
 # ---------------------------------------------------------------------------
@@ -219,6 +224,16 @@ def pct(mod, *keys):
     return None if v is None else round(v * 100, 2)
 
 
+def day(epoch):
+    """A Yahoo epoch-seconds date as 2026-11-28, or None."""
+    if not epoch or epoch <= 0:
+        return None
+    try:
+        return _dt.datetime.fromtimestamp(epoch, _dt.timezone.utc).date().isoformat()
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
 def annual_series(statements, *field_names):
     """[(year, value)] newest-first from a quoteSummary statement list."""
     out = []
@@ -357,6 +372,18 @@ def build_row(res, currency, ts=None):
     put("high_52w", g(sd, "fiftyTwoWeekHigh"))
     put("low_52w", g(sd, "fiftyTwoWeekLow"))
     put("short_pct_float", pct(ks, "shortPercentOfFloat"))
+
+    # ---- short interest (US exchanges report it twice a month; Yahoo has none elsewhere) ----
+    short = g(ks, "sharesShort")
+    if short is not None:
+        put("short_shares_m", round(short / 1e6, 4))
+        put("short_date", day(g(ks, "dateShortInterest")))
+        prior = g(ks, "sharesShortPriorMonth")
+        if prior is not None:
+            put("short_prior_m", round(prior / 1e6, 4))
+            put("short_prior_date", day(g(ks, "sharesShortPreviousMonthDate")))
+        put("short_ratio", g(ks, "shortRatio"))          # days of average volume to buy them all back
+        put("short_pct_out", pct(ks, "sharesPercentSharesOut"))
 
     # ---- size / per share ----
     cap = g(pr, "marketCap") or g(sd, "marketCap") or g(ks, "marketCap")
@@ -645,12 +672,16 @@ def main():
     if not rows:
         return
 
-    allowed = set(CORE_COLS) | existing_columns(db, EXTRA1 + EXTRA2)
+    allowed = set(CORE_COLS) | existing_columns(db, EXTRA1 + EXTRA2 + SHORT)
+    if not allowed & set(SHORT):
+        log("  The short-interest columns aren't in the database yet — run "
+            "supabase/migration_short_interest.sql to save shares short, days to cover "
+            "and the monthly change for the stock page.")
     with_about = bool(existing_columns(db, ABOUT))
     if not with_about:
         log("  The about column isn't in the database yet — run supabase/migration_about.sql "
             "to save what each company does.")
-    missing = (set(EXTRA1) | set(EXTRA2)) - allowed
+    missing = (set(EXTRA1) | set(EXTRA2)) - allowed     # SHORT is reported above
     if missing:
         have2 = allowed & set(EXTRA2)
         if not have2:
