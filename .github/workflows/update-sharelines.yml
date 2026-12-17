@@ -1,0 +1,36 @@
+name: Update share lines
+
+# Every other line of shares a US company has listed (share classes, preferreds,
+# notes, warrants, units and rights) for the "Other shares" box in the stock pop-up.
+# From Nasdaq Trader's symbol directory, the official list of everything listed on
+# Nasdaq, NYSE, NYSE American, NYSE Arca and Cboe. No API key.
+#
+# Once each weekday, after Nasdaq publishes the day's list. Saves into
+# stocks.share_lines, so run migration_share_lines.sql once first.
+on:
+  schedule:
+    - cron: "15 23 * * 1-5"      # 23:15 UTC, after the US close
+  workflow_dispatch:
+
+concurrency:
+  group: update-sharelines
+  cancel-in-progress: true
+
+env:
+  SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+  SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+
+jobs:
+  sharelines:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: scripts/requirements.txt
+      - run: pip install -r scripts/requirements.txt
+      - name: Share classes, preferreds, warrants, units and rights
+        run: python scripts/update_share_lines.py
