@@ -13,6 +13,10 @@ So this script does three things rather than failing silently:
 
 Run `python scripts/update_eurex.py --probe` to test one contract and dump the
 raw response without touching Supabase.
+
+It keeps to its own time limit (8 minutes unless --deadline says otherwise) and
+stops early when Stooq doesn't answer at all, so a stalled Stooq can't run the
+job into GitHub's time limit. Whatever it has read by then is saved.
 """
 import argparse
 import csv
@@ -60,17 +64,23 @@ EUREX = [
 
 SESSION = requests.Session()
 SESSION.headers.update(HEADERS)
-_diag = {"requests": 0, "html_back": 0, "empty": 0, "blocked_hint": False}
+_diag = {"requests": 0, "html_back": 0, "empty": 0, "blocked_hint": False, "no_answer": 0}
+# Stooq either answers within a few seconds or not at all, so don't wait long:
+# 5 s to connect, 8 s for the reply.
+TIMEOUT = (5, 8)
+DEFAULT_DEADLINE = 480          # seconds; the workflows allow 15 to 20 minutes
+GIVE_UP_AFTER = 3               # contracts in a row with no answer at all
 
 
-def get(url, timeout=12):
+def get(url, timeout=TIMEOUT):
     """One GET. Returns (status, text) or (None, None) on a network error."""
     _diag["requests"] += 1
     try:
         r = SESSION.get(url, timeout=timeout)
         return r.status_code, r.text
     except requests.RequestException as e:
-        log(f"    network error: {e}")
+        _diag["no_answer"] += 1
+        log(f"    network error: {e.__class__.__name__}")
         return None, None
 
 
@@ -127,9 +137,11 @@ def describe(status, text):
     return f"HTTP {status}, {len(body)}B, {kind}: {head!r}"
 
 
-def fetch_contract(code, verbose=False):
+def fetch_contract(code, verbose=False, deadline=lambda: False):
     """Try every spelling and both endpoints. Returns (quote, symbol_used) or (None, None)."""
     for sym in (f"{code}.f", code, f"f.{code}"):
+        if deadline():
+            break
         status, text = get(CSV_URL.format(sym=sym))
         q = from_csv(text)
         if verbose or q is None:
@@ -153,8 +165,8 @@ def main():
     ap.add_argument("--probe-code", default="fsmi", help="Which contract to probe (default fsmi).")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--fast", action="store_true", help="Accepted for symmetry; this script is already price-only.")
-    ap.add_argument("--deadline", type=float, default=0,
-                    help="Seconds. Stop fetching after this long and save what we have.")
+    ap.add_argument("--deadline", type=float, default=DEFAULT_DEADLINE,
+                    help=f"Seconds. Stop fetching after this long and save what we have (default {DEFAULT_DEADLINE}).")
     args = ap.parse_args()
 
     if args.probe:
@@ -172,18 +184,27 @@ def main():
         return
 
     started = time.monotonic()
-    out_of_time = lambda: args.deadline and (time.monotonic() - started) > args.deadline
+    out_of_time = lambda: args.deadline > 0 and (time.monotonic() - started) > args.deadline
 
-    rows, misses = [], []
+    rows, misses, silent = [], [], 0
     for code, name, group, cur, region in EUREX:
         if out_of_time():
             log(f"Deadline reached — saving {len(rows)} and leaving the rest.")
             break
         log(f"  {code}:")
-        q, sym = fetch_contract(code)
+        before = (_diag["requests"], _diag["no_answer"])
+        q, sym = fetch_contract(code, deadline=lambda: out_of_time())
         if not q:
             misses.append(code)
+            # every request for this contract went unanswered: Stooq is down or stalling
+            asked, unanswered = _diag["requests"] - before[0], _diag["no_answer"] - before[1]
+            silent = silent + 1 if asked and asked == unanswered else 0
+            if silent >= GIVE_UP_AFTER and not rows:
+                log(f"Stooq hasn't answered a single request for {silent} contracts in a row; "
+                    "stopping early rather than waiting out the time limit.")
+                break
             continue
+        silent = 0
         price = q["close"]
         log(f"    -> {price} {cur} via {sym} ({q['src']})")
         rows.append({
@@ -205,9 +226,13 @@ def main():
     log("")
     log(f"SUMMARY: {len(rows)} contracts read, {len(misses)} missed {misses}")
     log(f"  requests made: {_diag['requests']}, html-instead-of-csv: {_diag['html_back']}, "
-        f"empty bodies: {_diag['empty']}")
+        f"empty bodies: {_diag['empty']}, no answer: {_diag['no_answer']}, "
+        f"took {time.monotonic() - started:.0f}s")
     if not rows:
-        if _diag["blocked_hint"] or _diag["html_back"] >= _diag["requests"] / 2:
+        if _diag["no_answer"] and _diag["no_answer"] >= _diag["requests"] / 2:
+            log("  DIAGNOSIS: Stooq didn't answer (timeouts or refused connections). Usually")
+            log("  temporary; the next run tries again.")
+        elif _diag["blocked_hint"] or _diag["html_back"] >= _diag["requests"] / 2:
             log("  DIAGNOSIS: Stooq served HTML to every request. This runner's IP is almost")
             log("  certainly being refused — the same URLs work from your own browser. Stooq")
             log("  will not work from GitHub Actions; we need a different Eurex source.")
