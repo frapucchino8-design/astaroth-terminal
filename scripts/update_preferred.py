@@ -10,6 +10,10 @@ a curated list of the larger, liquid US issues below. To add your own, drop the
 Yahoo symbol into TICKERS — the format is the common ticker, a hyphen, then P
 and the series letter, so Bank of America's series L is BAC-PL.
 
+Some newer preferreds trade under a ticker of their own instead (Strive's SATA,
+Strategy's STRK, STRF, STRD and STRC). Those go in NAMED, with their terms
+written out, because Yahoo's data gets them wrong — see the note there.
+
 Par value and coupon are not in Yahoo's data as fields, so:
   * the coupon is read out of the security's name, which nearly always carries it
     ("... 6.00% Non-Cumulative Preferred, Series CC" → 6.00)
@@ -85,6 +89,21 @@ CIM-PA CIM-PB CIM-PC CIM-PD
 MFA-PB MFA-PC
 NYMT-PD NYMT-PE NYMT-PF NYMT-PG
 """.split()
+
+# Preferreds with a ticker of their own rather than COMMON-Px. Yahoo names these
+# by the issuer alone ("Strategy Inc"), which hides the coupon and makes them look
+# like the common stock, and they can trade far below par (STRK at $52 on a $100
+# par), so par_from_price would call them $25 issues. Their terms are written out:
+#     symbol: (name, par, coupon %, or None when the rate floats and is reset monthly)
+# A floating-rate issue's yield comes from Yahoo's dividend rate instead.
+NAMED = {
+    "SATA": ("Strive Variable Rate Series A Perpetual Preferred", 100.0, None),
+    "STRC": ("Strategy Variable Rate Series A Perpetual Stretch Preferred", 100.0, None),
+    "STRD": ("Strategy 10.00% Series A Perpetual Stride Preferred", 100.0, 10.0),
+    "STRF": ("Strategy 10.00% Series A Perpetual Strife Preferred", 100.0, 10.0),
+    "STRK": ("Strategy 8.00% Series A Perpetual Strike Preferred", 100.0, 8.0),
+}
+TICKERS += [t for t in NAMED if t not in TICKERS]
 
 # "6.00%", "6 1/2%", "4.875 %" anywhere in the name
 COUPON_RE = re.compile(r"(\d{1,2})(?:\s+(\d)/(\d)|[.,](\d{1,4}))?\s*%")
@@ -168,10 +187,11 @@ def main():
             time.sleep(args.sleep)
             continue
 
-        name = info.get("longName") or info.get("shortName") or sym
+        fixed = NAMED.get(sym)
+        name = fixed[0] if fixed else (info.get("longName") or info.get("shortName") or sym)
         prev = num(info.get("regularMarketPreviousClose") or info.get("previousClose"))
-        par = par_from_price(price)
-        coupon = coupon_from_name(name)
+        par = fixed[1] if fixed else par_from_price(price)
+        coupon = fixed[2] if fixed else coupon_from_name(name)
         # The dividend is the coupon on par; the yield is that against the price.
         annual = (coupon / 100 * par) if (coupon and par) else num(info.get("dividendRate"))
         dy = round(annual / price * 100, 3) if (annual and price) else num(info.get("dividendYield"), scale=100, digits=3)
