@@ -25,6 +25,9 @@ What it writes, per stock (whatever Yahoo has):
               short interest, for the stock page (migration_short_interest.sql)
   about       about: what the company does, in two or three sentences, for the
               stock page (migration_about.sql)
+  spac        is_spac: whether it is a SPAC (a blank-check shell holding cash to buy a
+              company), from Yahoo's industry and profile text, for the stock page's
+              label and the SPACs screener (migration_spac.sql)
 
 It runs in slices, oldest-first, and picks up where it stopped:
 
@@ -77,6 +80,7 @@ EXTRA2 = ["roe", "roa", "gross_margin", "operating_margin", "current_ratio",
           "earnings_growth_q", "revenue_growth_q", "ebitda_usd_m",
           "book_value_ps", "short_pct_float"]
 ABOUT = ["about"]      # migration_about.sql
+SPAC = ["is_spac"]     # migration_spac.sql
 SHORT = ["short_shares_m", "short_prior_m", "short_ratio", "short_pct_out",
          "short_date", "short_prior_date"]      # migration_short_interest.sql
 
@@ -573,6 +577,27 @@ def _cut(s, most):
     return head + end
 
 
+# ---------------------------------------------------------------------------
+# SPACs: Yahoo files them under the industry "Shell Companies"; their profile text
+# says "blank check company" or "does not have significant operations … merger".
+# ---------------------------------------------------------------------------
+_SPAC_TEXT = re.compile(r"\bblank[- ]check\b|\bspecial[- ]purpose acquisition\b", re.I)
+_NO_OPS = re.compile(r"\b(?:does not|doesn't|did not) (?:yet )?have (?:any )?(?:significant|material) operations\b|"
+                     r"\bhas (?:no|not yet commenced any) (?:significant |material )?operations\b", re.I)
+_DEAL = re.compile(r"\b(?:merger|business combination|share exchange|asset acquisition)\b", re.I)
+
+
+def spac_of(profile):
+    """True for a SPAC, False when the profile says otherwise, None with no profile to go by."""
+    ind = f"{profile.get('industry') or ''} {profile.get('industryKey') or ''}"
+    text = profile.get("longBusinessSummary") or ""
+    if not ind.strip() and not text.strip():
+        return None
+    if re.search(r"shell[- ]compan", ind, re.I):
+        return True
+    return bool(_SPAC_TEXT.search(text) or (_NO_OPS.search(text) and _DEAL.search(text)))
+
+
 def short_about(text, most=360):
     """The first sentence (what it makes or does), then its business lines if they fit."""
     t = re.sub(r"\s+", " ", text or "").strip()
@@ -681,6 +706,10 @@ def main():
     if not with_about:
         log("  The about column isn't in the database yet — run supabase/migration_about.sql "
             "to save what each company does.")
+    with_spac = bool(existing_columns(db, SPAC))
+    if not with_spac:
+        log("  The is_spac column isn't in the database yet — run supabase/migration_spac.sql "
+            "to mark SPACs for the stock page and the SPACs screener.")
     missing = (set(EXTRA1) | set(EXTRA2)) - allowed     # SHORT is reported above
     if missing:
         have2 = allowed & set(EXTRA2)
@@ -717,6 +746,10 @@ def main():
             about = short_about((res.get("assetProfile") or {}).get("longBusinessSummary"))
             if about:
                 rec["about"] = about
+        if with_spac:
+            spac = spac_of(res.get("assetProfile") or {})
+            if spac is not None:
+                rec["is_spac"] = spac
         rec["symbol"] = sym
         rec["region"] = row.get("region") or "US"
         rec["fundamentals_updated_at"] = now_iso()
