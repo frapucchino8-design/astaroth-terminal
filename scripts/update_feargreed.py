@@ -4,12 +4,17 @@ Reads CNN's public feed (the same data behind money.cnn.com/markets/fear-and-gre
 and stores the headline score, its rating, the prior readings, and the seven
 component indicators in the market_indicators table.
 
+It also keeps the S&P 500 P/E chart on the same page current, once a day: the
+site has every month since 1871 built in, and this saves the newest ones on top.
+
     python update_feargreed.py
 
 Run supabase/migration_indicators.sql once first. Needs SUPABASE_URL and
 SUPABASE_SERVICE_ROLE_KEY, like the other scripts. No API key.
 """
+import csv
 import datetime as dt
+import io
 import time
 
 import requests
@@ -122,6 +127,53 @@ def _stored(db):
         return {}
 
 
+# Robert Shiller's monthly S&P 500 multiples (shillerdata.com), read from a daily CSV copy of
+# his file: the price over the last 12 months of reported earnings, and over ten years of them.
+PE_CSV = {"pe": "https://eco3min.fr/dataset/sp500-pe-ratio.csv",
+          "cape": "https://eco3min.fr/dataset/sp500-cape-ratio.csv"}
+PE_FROM = "2026-01"          # older months are built into the site
+PE_EVERY = 20 * 3600         # it changes once a month, so once a day is plenty
+
+
+def _pe_months(text):
+    """{'2026-01': 29.1, …} from one CSV, or None if it doesn't look right."""
+    out, rows = {}, 0
+    for row in csv.reader(io.StringIO(text)):
+        if len(row) < 2 or len(row[0]) < 7 or not row[0][:4].isdigit():
+            continue
+        v = num(row[1], digits=2)
+        if v is None or not 1 < v < 500:
+            continue
+        rows += 1
+        if row[0][:7] >= PE_FROM:
+            out[row[0][:7]] = v
+    return out if rows > 1700 and out else None
+
+
+def pe_history(old):
+    """The newest months of both multiples. Whatever doesn't answer keeps last run's numbers."""
+    old = old if isinstance(old, dict) else {}
+    now = time.time()
+    if now - (old.get("checked") or 0) < PE_EVERY:
+        return old
+    out, ok = dict(old), False
+    for key, url in PE_CSV.items():
+        try:
+            r = requests.get(url, headers={"User-Agent": _UA}, timeout=30)
+        except requests.RequestException as e:
+            log(f"  S&P 500 {key}: {e.__class__.__name__}")
+            continue
+        got = _pe_months(r.text) if r.status_code == 200 else None
+        if not got:
+            log(f"  S&P 500 {key}: HTTP {r.status_code}, nothing usable")
+            continue
+        out[key], ok = {**(old.get(key) or {}), **got}, True
+        log(f"S&P 500 {key}: {got[max(got)]} for {max(got)}")
+    if ok:
+        out["checked"] = int(now)
+    return out
+
+
 def main():
     db = Supabase()
     data = fetch()
@@ -169,7 +221,7 @@ def main():
         "rating": rating,
         "as_of": fg.get("timestamp") or now_iso(),
         "extra": {"components": comps, "prev": prev, "history": hist,
-                  "series": series, "source": "CNN Business"},
+                  "series": series, "pe": pe_history(old.get("pe")), "source": "CNN Business"},
         "updated_at": now_iso(),
     }
     r = db.s.post(f"{db.url}/market_indicators?on_conflict=name", json=[row], timeout=60,
