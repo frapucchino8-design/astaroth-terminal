@@ -85,6 +85,21 @@ class Finnhub:
         return None
 
 
+# A company that was bought out, wound up or renamed keeps its last price at every source for months.
+# Such a price is dated to the day it's from, at midnight sharp, instead of to now: the app reads that
+# as "no longer trades" and leaves the name out of its lists.
+DEAD_AFTER_DAYS = 30
+
+
+def dead_since(traded):
+    """The day of the last trade when that's over a month ago, else None. traded: unix seconds.
+    A missing or impossible time counts as alive."""
+    t = num(traded)
+    if not t or t < 946684800 or t > time.time() - DEAD_AFTER_DAYS * 86400:
+        return None
+    return time.strftime("%Y-%m-%dT00:00:00+00:00", time.gmtime(t))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--budget-minutes", type=float, default=300,
@@ -226,25 +241,40 @@ def main():
 
     # 2. Prices ---------------------------------------------------------------
     log(f"Updating prices for {len(symbols)} stocks …")
-    batch, done = [], 0
+    batch, done, dead = [], 0, []
     for i, sym in enumerate(symbols, 1):
         if time.monotonic() > deadline:
             log("Time budget used up during prices.")
             break
         q = fh.get("/quote", symbol=sym)
         if q and num(q.get("c")):
-            batch.append({
+            row = {
                 "symbol": sym,
                 "region": "US",
                 "price": num(q["c"]),
                 "change_pct": num(q.get("dp"), digits=3),
                 "quote_updated_at": now_iso(),
-            })
+            }
+            day = dead_since(q.get("t"))
+            if day:
+                dead.append((row, day))      # saved below, once it's clear how many there are
+            else:
+                batch.append(row)
         if len(batch) >= 250:
             db.upsert(batch)
             done += len(batch)
             batch = []
             log(f"  prices: {i}/{len(symbols)}")
+    # A few dozen at most. If it's more, the source's clock is off, not that many companies:
+    # then they keep today's date like all the others.
+    if len(dead) > max(40, (done + len(batch)) * 0.03):
+        log(f"{len(dead)} prices claim to be over {DEAD_AFTER_DAYS} days old. Too many to be true, dated to today.")
+        batch += [row for row, _ in dead]
+    elif dead:
+        batch += [{**row, "change_pct": None, "quote_updated_at": day} for row, day in dead]
+        names = sorted(row["symbol"] for row, _ in dead)
+        log(f"{len(dead)} haven't traded for {DEAD_AFTER_DAYS} days, so the app leaves them out: "
+            f"{', '.join(names[:30])}{' …' if len(names) > 30 else ''}")
     if batch:
         db.upsert(batch)
         done += len(batch)
