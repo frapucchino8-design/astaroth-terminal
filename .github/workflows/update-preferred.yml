@@ -1,13 +1,14 @@
 name: Update preferred shares
 
-# Nothing was running scripts/update_preferred.py, which is why the database has
-# no preferred rows and the Preferred chip in Search comes up empty.
+# Every preferred listed in the US, about 470, with the day's closing price, its yield
+# and its terms. New ones show up by themselves and called ones go: which there are
+# comes from Nasdaq Trader's symbol directory, prices and dividends from Yahoo.
 #
-# Preferred shares don't need daily updates — the price barely moves and the
-# figures that matter (coupon, par) never change. Saturday morning is plenty.
+# Once each weekday, after the US close. It takes a few minutes.
+# Needs scripts/update_share_lines.py next to it.
 on:
   schedule:
-    - cron: "33 06 * * 6"       # Saturday 06:33 UTC
+    - cron: "05 22 * * 1-5"      # 22:05 UTC, after the US close
   workflow_dispatch:
 
 concurrency:
@@ -17,8 +18,7 @@ concurrency:
 jobs:
   update:
     runs-on: ubuntu-latest
-    # ~110 tickers at ~1s each plus yfinance overhead; capped so a stall can't
-    # burn an hour of runner time.
+    # five requests for a hundred symbols each; capped so a stall can't burn an hour
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
