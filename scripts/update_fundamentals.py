@@ -318,6 +318,55 @@ def growth_windows(series):
 
 
 # ---------------------------------------------------------------------------
+# Dividend yield. This script is the one that decides it: update_us.py and
+# update_ch.py only fill it in for names this one hasn't read yet. They used to
+# write it too, every few hours, from other sources, so a REIT's yield depended
+# on which of them had run last.
+# ---------------------------------------------------------------------------
+# These pay in two parts on the same day (a normal dividend and one out of
+# reserves). Yahoo's forward rate has only one of them, its trailing rate both.
+TWO_PARTS = {"MOBN.SW"}
+
+
+def dividend_yield(sym, sd, ks, price, same_currency=True):
+    """The next year's dividends against today's price, in percent.
+
+    Goes by the latest declared rate, so a cut or a raise counts straight away and
+    a one-off special doesn't. 0 for a company that pays nothing, or that has
+    stopped paying; None when Yahoo has no figure that can be trusted.
+    """
+    rate, fwd = g(sd, "dividendRate"), g(sd, "dividendYield")
+    paid = g(sd, "trailingAnnualDividendRate")
+    if sym in TWO_PARTS and paid and price:
+        rate, fwd = paid, paid / price
+    if rate is None and fwd is None:
+        # No forward figure, so what it paid over the past year. Yahoo adds that up
+        # in the company's own currency: over a US price, TSMC would yield 8%.
+        fwd = g(sd, "trailingAnnualDividendYield") or 0
+        if fwd and not same_currency:
+            return None
+    elif rate and price:
+        # Yahoo works its own yield out on an older price, up to a day behind. The
+        # check leaves out quotes in pence, where the rate is in pounds.
+        now = rate / price
+        if not fwd or 2 / 3 < now / fwd < 1.5:
+            fwd = now
+    if not fwd:
+        return 0.0
+    # Yahoo goes on showing the old rate after a company stops paying. The payment
+    # list ends early for some foreign names, so the ex-date has a say as well.
+    last = max(g(ks, "lastDividendDate") or 0, g(sd, "exDividendDate") or 0)
+    if last:
+        amount = g(ks, "lastDividendValue")
+        times = rate / amount if rate and amount else 1
+        a_year = next((n for n in (12, 6, 4, 3, 2) if abs(times / n - 1) < 0.1), 1)
+        gap = 365 / a_year
+        if (time.time() - last) / 86400 > gap + (60 if gap < 100 else 95):
+            return 0.0
+    return round(fwd * 100, 3)
+
+
+# ---------------------------------------------------------------------------
 # Turn one quoteSummary result into a row of columns
 # ---------------------------------------------------------------------------
 def build_row(res, currency, ts=None):
@@ -352,12 +401,11 @@ def build_row(res, currency, ts=None):
     put("book_value_ps", g(ks, "bookValue"))
 
     # ---- dividend yield (growth & streak are update_dividends.py's job) ----
-    dy = g(sd, "dividendYield")
-    if dy is None:
-        dy = g(sd, "trailingAnnualDividendYield")
-    if dy is not None:
-        # Yahoo gives a fraction (0.032). Guard the odd feed that already sends 3.2.
-        put("dividend_yield", round(dy * 100, 3) if dy < 1 else round(dy, 3))
+    # Written even when it's empty, so an old figure can't stay behind.
+    if sd:
+        rec["dividend_yield"] = dividend_yield(
+            pr.get("symbol"), sd, ks, g(pr, "regularMarketPrice") or g(fd, "currentPrice"),
+            fin_cur == (currency or "USD"))
 
     # ---- margins & returns on capital ----
     put("net_margin", pct(fd, "profitMargins") or pct(ks, "profitMargins"))
