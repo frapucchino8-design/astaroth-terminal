@@ -128,6 +128,13 @@ def main():
         symbols = symbols[:args.limit]
 
     builtin_syms = {s + ".SW" for s in BUILTIN}
+    # The dividend yield comes from update_fundamentals.py, which also notices a company
+    # that stopped paying. This one only fills it in for names that hasn't read yet.
+    try:
+        has_yield = {r["symbol"] for r in db.select(
+            "symbol", {"region": "eq.Switzerland", "deep_fundamentals_at": "not.is.null"})}
+    except RuntimeError:          # migration_deep_fundamentals.sql hasn't been run
+        has_yield = set()
     rows, skipped, saved = [], 0, 0
     dropped_foreign = dropped_nocap = dropped_wrongcur = 0
     kept_syms = set()   # only the genuine Swiss equities we actually stored
@@ -170,7 +177,7 @@ def main():
         pe = pe if pe and pe > 0 else None
         sector = YAHOO_SECTORS.get(info.get("sector"), "Other" if info.get("sector") else None)
         is_reit = sector == "Real Estate" or (info.get("industry") or "").lower().startswith("reit")
-        rows.append({
+        row = {
             "symbol": sym,
             "name": info.get("longName") or info.get("shortName") or sym,
             "exchange": "SIX",
@@ -195,7 +202,10 @@ def main():
             "low_52w": num(info.get("fiftyTwoWeekLow")),
             "quote_updated_at": now_iso(),
             "fundamentals_updated_at": now_iso(),
-        })
+        }
+        if sym in has_yield:
+            row.pop("dividend_yield")
+        rows.append(row)
         kept_syms.add(sym)
         if i % 25 == 0:
             log(f"  {i}/{len(symbols)}")
