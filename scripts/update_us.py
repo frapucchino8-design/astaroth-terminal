@@ -267,6 +267,14 @@ def main():
     if huge:
         log(f"{len(huge)} stocks claim a market cap of $1T or more — refreshing those first.")
         order = [s for s in order if s in huge] + [s for s in order if s not in huge]
+    # The dividend yield comes from Yahoo (update_fundamentals.py). Writing Finnhub's as
+    # well meant the number depended on whichever script ran last, so this one only
+    # stands in until Yahoo's has been read.
+    try:
+        from_yahoo = {r["symbol"] for r in db.select(
+            "symbol", {"region": "eq.US", "deep_fundamentals_at": "not.is.null"})}
+    except RuntimeError:          # migration_deep_fundamentals.sql hasn't been run
+        from_yahoo = set()
     log(f"Refreshing fundamentals, oldest first ({len(order)} candidates) …")
     batch, done = [], 0
     for sym in order:
@@ -313,8 +321,10 @@ def main():
         if multi_eps:
             row["eps_growth_3y"] = num(met.get("epsGrowth3Y"), digits=2)
             row["eps_growth_5y"] = num(met.get("epsGrowth5Y"), digits=2)
+        if sym in from_yahoo:
+            row.pop("dividend_yield")
         # never blank a value another script (update_fundamentals.py) already filled.
-        # pe and dividend_yield are left in: a loss or a cut dividend should clear them.
+        # pe is left in: a loss should clear it.
         for k in ("eps_growth", "eps_growth_3y", "eps_growth_5y", "pb",
                   "beta", "revenue_growth", "net_margin", "return_1y", "high_52w", "low_52w"):
             if row.get(k) is None:
