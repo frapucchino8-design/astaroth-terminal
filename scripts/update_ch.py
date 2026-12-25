@@ -117,6 +117,21 @@ def eps_growth(info, pe):
 SWISS_CURRENCIES = {"CHF"}
 
 
+# A company that was bought out, wound up or renamed keeps its last price at every source for months.
+# Such a price is dated to the day it's from, at midnight sharp, instead of to now: the app reads that
+# as "no longer trades" and leaves the name out of its lists.
+DEAD_AFTER_DAYS = 30
+
+
+def dead_since(traded):
+    """The day of the last trade when that's over a month ago, else None. traded: unix seconds.
+    A missing or impossible time counts as alive."""
+    t = num(traded)
+    if not t or t < 946684800 or t > time.time() - DEAD_AFTER_DAYS * 86400:
+        return None
+    return time.strftime("%Y-%m-%dT00:00:00+00:00", time.gmtime(t))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int, default=0, help="Only process this many stocks (for testing).")
@@ -177,6 +192,9 @@ def main():
         pe = pe if pe and pe > 0 else None
         sector = YAHOO_SECTORS.get(info.get("sector"), "Other" if info.get("sector") else None)
         is_reit = sector == "Real Estate" or (info.get("industry") or "").lower().startswith("reit")
+        dead = dead_since(info.get("regularMarketTime"))
+        if dead:
+            log(f"  {sym} last traded on {dead[:10]}, so the app leaves it out.")
         row = {
             "symbol": sym,
             "name": info.get("longName") or info.get("shortName") or sym,
@@ -188,7 +206,7 @@ def main():
             "industry": info.get("industry"),
             "summary": (info.get("longBusinessSummary") or "").strip()[:800] or None,
             "price": price,
-            "change_pct": round((price / prev - 1) * 100, 3) if prev else None,
+            "change_pct": round((price / prev - 1) * 100, 3) if prev and not dead else None,
             "market_cap_usd_b": round(cap * fx / 1e9, 3) if cap and fx else None,
             "pe": pe,
             "pb": num(info.get("priceToBook"), digits=2),
@@ -200,7 +218,7 @@ def main():
             "net_margin": num(info.get("profitMargins"), scale=100, digits=2),
             "high_52w": num(info.get("fiftyTwoWeekHigh")),
             "low_52w": num(info.get("fiftyTwoWeekLow")),
-            "quote_updated_at": now_iso(),
+            "quote_updated_at": dead or now_iso(),
             "fundamentals_updated_at": now_iso(),
         }
         if sym in has_yield:
