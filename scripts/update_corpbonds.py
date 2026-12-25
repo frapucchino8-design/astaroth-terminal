@@ -8,7 +8,13 @@ they're a few thousand real US corporate bonds, no API key.
     python update_corpbonds.py
     python update_corpbonds.py --only LQD
 
-Run supabase/migration_corporate_bonds.sql once first. Needs SUPABASE_URL and
+Each run also saves every bond's price and yield for the day into
+corporate_bond_history, so the bond pop-up can chart its history. Every day is
+kept for KEEP_DAILY_DAYS, then one day a week, up to KEEP_DAYS.
+
+Run supabase/migration_corporate_bonds.sql once first, and
+supabase/migration_corporate_bond_history.sql for the history (without it the
+bonds still update, there's just no history). Needs SUPABASE_URL and
 SUPABASE_SERVICE_ROLE_KEY.
 """
 import argparse
@@ -36,6 +42,13 @@ URL = ("https://www.ishares.com/us/products/{pid}/fund/1467271812596.ajax"
 
 DATE_FORMATS = ("%Y-%m-%d", "%b %d, %Y", "%d/%b/%Y", "%m/%d/%Y", "%d-%b-%Y")
 
+# Price history: every day for this long, then one day a week, up to KEEP_DAYS.
+KEEP_DAILY_DAYS = 92
+KEEP_DAYS = 730
+
+# The date each holdings file says it's "as of", by fund ticker.
+AS_OF = {}
+
 
 def to_float(v):
     if v is None:
@@ -58,6 +71,20 @@ def to_date(v):
             return dt.datetime.strptime(s, fmt).date().isoformat()
         except ValueError:
             continue
+    return None
+
+
+def as_of_in(cells):
+    """The holdings date from a file's header cells, e.g. 'Fund Holdings as of' | 'Nov 28, 2026'
+    (iShares) or 'Holdings:' | 'As of 28-Nov-2026' (SPDR)."""
+    cells = [str(c or "").strip().strip('"') for c in cells]
+    for i, c in enumerate(cells):
+        m = re.search(r"as of[:\s,]*(.*)$", c, re.I)
+        if not m:
+            continue
+        d = to_date(m.group(1).strip()) or (to_date(cells[i + 1]) if i + 1 < len(cells) else None)
+        if d:
+            return d
     return None
 
 
@@ -103,6 +130,11 @@ def parse_holdings(text, grade, source):
             break
     if start is None:
         return []
+    for line in lines[:start]:
+        d = as_of_in(next(csv.reader([line]), []))
+        if d:
+            AS_OF[source] = d
+            break
     reader = csv.DictReader(io.StringIO("\n".join(lines[start:])))
     out = []
     for row in reader:
@@ -216,6 +248,11 @@ def fetch_spdr(ticker, grade):
     head = next((i for i, row in enumerate(rows) if row and row[0] == "Name"), None)
     if head is None:
         return []
+    for row in rows[:head]:
+        d = as_of_in(row or ())
+        if d:
+            AS_OF[ticker] = d
+            break
     cols = {str(v).strip(): i for i, v in enumerate(rows[head]) if v}
     get = lambda row, k: row[cols[k]] if k in cols and cols[k] < len(row) else None
     out = []
@@ -252,6 +289,44 @@ def upsert(db, rows):
                 raise SystemExit("The corporate_bonds table isn't in the database yet. "
                                  "Run supabase/migration_corporate_bonds.sql once, then run this again.")
             raise SystemExit(f"Saving corporate bonds failed ({r.status_code}): {r.text[:300]}")
+
+
+def history_day():
+    """The day the numbers are for: the newest holdings date, if it's recent; otherwise today."""
+    today = dt.datetime.now(dt.timezone.utc).date()
+    days = [dt.date.fromisoformat(d) for d in AS_OF.values()]
+    days = [d for d in days if today - dt.timedelta(days=10) <= d <= today]
+    return (max(days) if days else today).isoformat()
+
+
+def save_history(db, rows, day):
+    """One price/yield point per bond for `day`, then thin out the old ones.
+    Never fails the run: the bonds themselves are already saved."""
+    snap = {}
+    for r in rows:
+        if r["price"] is None and r["ytm"] is None:
+            continue
+        key = r["isin"] or r["id"]
+        snap[key] = {"id": key, "d": day,
+                     "price": None if r["price"] is None else round(r["price"], 3),
+                     "ytm": None if r["ytm"] is None else round(r["ytm"], 3)}
+    snap = list(snap.values())
+    for i in range(0, len(snap), 1000):
+        r = db.s.post(f"{db.url}/corporate_bond_history?on_conflict=id,d", json=snap[i:i + 1000], timeout=120,
+                      headers={"Prefer": "resolution=merge-duplicates,return=minimal"})
+        if r.status_code >= 300:
+            if "corporate_bond_history" in r.text and ("does not exist" in r.text or "schema cache" in r.text):
+                log("Price history isn't being recorded: run supabase/migration_corporate_bond_history.sql once.")
+            else:
+                log(f"Saving the price history failed ({r.status_code}): {r.text[:300]}")
+            return
+    log(f"Saved {len(snap)} prices to the history for {day}.")
+    r = db.s.post(f"{db.url}/rpc/prune_corporate_bond_history", timeout=120,
+                  json={"keep_daily": KEEP_DAILY_DAYS, "keep_days": KEEP_DAYS})
+    if r.status_code >= 300:
+        log(f"Couldn't thin out the old history ({r.status_code}): {r.text[:200]}")
+    elif r.text.strip() not in ("", "0", "null"):
+        log(f"Thinned out {r.text.strip()} old history rows.")
 
 
 def main():
@@ -294,6 +369,7 @@ def main():
     upsert(db, rows)
     ig = sum(1 for r in rows if r["grade"] == "IG")
     log(f"Saved {len(rows)} corporate bonds ({ig} investment grade, {len(rows) - ig} high yield).")
+    save_history(db, rows, history_day())
 
 
 if __name__ == "__main__":
