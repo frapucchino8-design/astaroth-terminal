@@ -15,6 +15,9 @@ How the lines are put together:
   * NYSE and the others share a root ticker and mark the line with a suffix:
     BAC$L (BAC-L) is a preferred, OXY+ a warrant, AAC= a unit, AIIA^ a right and
     BRK.A a share class.
+  * Some have a ticker of their own or trade on another exchange than the common stock:
+    Duke Energy's notes are DUKB, Prospect Capital's preferred is on the NYSE and its
+    stock on Nasdaq. Those join the one company with common stock that has their name.
 
 Run supabase/migration_share_lines.sql first. It adds the share_lines column.
 
@@ -47,6 +50,15 @@ FRACTIONS = {
 # Common Stock" and "Lennar Corporation Class B" share "Lennar Corporation" and no more.
 DESC_START = re.compile(r"^(class|series|common|ordinary|new|depositary|american|warrants?|units?|rights?|"
                         r"redeemable|non|perp|pfd|preferred|\d)", re.I)
+
+
+# Where a full name stops being the company and starts saying what the line is
+WHAT = re.compile(r"[\s,]+(?:\$?\d{1,2}(?:\.\d+| \d/\d{1,2})?\s*%|common\b|ordinary\b|class [a-z]\b|(?:20\d\d )?series\b|american dep|deposit[ao]ry|"
+                  r"preferred|pfd|perp|limited partner|units?\b|warrants?\b|rights?\b|redeemable|non[- ]|fixed|float|variable|cumulative|"
+                  r"convertible|mandatory|trust pref|shares of|subordinate|new common|each\b|closed end|(?:junior |senior )?(?:sub|notes?\b)).*$", re.I)
+# A preferred whose ticker starts like somebody else's: El Paso belongs to Kinder Morgan now, and EP is Empire Petroleum
+OWNER = {"EP-C": "KMI"}
+LEGAL = re.compile(r"\b(incorporated|inc|corporation|corp|company|co|limited|ltd|plc|l p|lp|llc|the|new$)\b")
 
 
 def log(msg):
@@ -85,6 +97,12 @@ def norm_issuer(s):
     return re.sub(r"\s+", " ", s).strip()
 
 
+def company_of(name):
+    """'Duke Energy Corporation 5.625% Junior Subordinated Debentures due 2078' -> 'duke energy'."""
+    name = WHAT.sub("", re.sub(r"\([^)]*\)", " ", name))
+    return re.sub(r"\s+", " ", LEGAL.sub(" ", norm_issuer(name))).strip()
+
+
 def kind_of(desc, suffix=""):
     """What a line is, from the exchange's suffix first and its description second."""
     d = desc.lower()
@@ -114,10 +132,10 @@ def kind_of(desc, suffix=""):
 
 
 def coupon_of(d):
-    m = re.search(r"(\d{1,2}(?:\.\d{1,4})?)\s*%", d)
+    m = re.search(r"(\d{1,2}(?:\.\d{1,4})?)(?: (\d)/(\d{1,2}))?\s*%", d)
     if not m:
         return ""
-    v = float(m.group(1))
+    v = float(m.group(1)) + (int(m.group(2)) / int(m.group(3)) if m.group(2) else 0)      # (also "5 1/2%")
     return f"{v:.3f}".rstrip("0").rstrip(".") + "%" if v != int(v) else f"{v:.2f}%"
 
 
@@ -232,7 +250,7 @@ def yahoo_of(nq_sym):
 
 def build(nasdaq_txt, other_txt):
     """{group key: [line, ...]} for every company with two or more lines."""
-    groups = {}
+    groups, named = {}, {}                      # named: what each group's company is called
 
     for r in rows_of(nasdaq_txt):
         sym = clean(r.get("Symbol"))
@@ -241,6 +259,7 @@ def build(nasdaq_txt, other_txt):
         name = clean(r.get("Security Name"))
         issuer, desc = (name.split(" - ", 1) + [""])[:2] if " - " in name else (name, "")
         k = kind_of(desc)
+        named["Q:" + norm_issuer(issuer)] = company_of(issuer)
         groups.setdefault("Q:" + norm_issuer(issuer), []).append({
             "t": sym, "y": sym, "k": k, "n": label_of(k, desc), "f": clean(desc)[:220], "x": "NASDAQ",
         })
@@ -253,26 +272,36 @@ def build(nasdaq_txt, other_txt):
         m = re.match(r"^([A-Z]+)([-.+=^].*)?$", nq)
         if not m:
             continue
-        by_root.setdefault(m.group(1), []).append((r, m.group(2) or ""))
+        by_root.setdefault(OWNER.get(nq) or m.group(1), []).append((r, m.group(2) or ""))
     for root, lines in by_root.items():
-        if len(lines) < 2:
-            continue
         names = [clean(r.get("Security Name")) for r, _ in lines]
+        named["O:" + root] = company_of(names[0])
         # what the lines share at the front is the issuer; the rest says what each one is
         words = [n.split(" ") for n in names]
-        cut = 0
-        while (all(len(w) > cut for w in words) and len({w[cut].lower() for w in words}) == 1
+        cut = 0 if len(lines) > 1 else len(WHAT.sub("", names[0]).split(" "))
+        while (len(lines) > 1 and all(len(w) > cut for w in words) and len({w[cut].lower() for w in words}) == 1
                and not DESC_START.match(words[0][cut])):
             cut += 1
         for (r, suf), w in zip(lines, words):
             desc = " ".join(w[cut:]) or " ".join(w)
             k = kind_of(desc, suf)
-            act = clean(r.get("ACT Symbol"))
-            show = act if k == "class" else yahoo_of(root + suf)
+            act, ysym = clean(r.get("ACT Symbol")), yahoo_of(clean(r.get("NASDAQ Symbol")))
+            show = act if k == "class" else ysym
             groups.setdefault("O:" + root, []).append({
-                "t": show, "y": yahoo_of(root + suf), "k": k, "n": label_of(k, desc, suf),
+                "t": show, "y": ysym, "k": k, "n": label_of(k, desc, suf),
                 "f": clean(desc)[:220], "x": exch.get(r.get("Exchange"), "NYSE"),
             })
+
+    # A family without common stock joins the company of the same name, if there is exactly one.
+    # Going by "8.5%", "Series B" or "due 2060", so that a fund with "Preferred" in its name isn't taken for one.
+    stock = {}
+    for key, lines in groups.items():
+        if any(x["k"] == "class" for x in lines):
+            stock.setdefault(named[key], []).append(key)
+    for key in [k for k in groups if k not in {x for v in stock.values() for x in v}]:
+        home = stock.get(named[key]) if named[key] else None
+        if home and len(home) == 1 and all(re.search(r"%|\bseries\b|\bdue\b|warrant|right", x["f"], re.I) for x in groups[key]):
+            groups[home[0]] += groups.pop(key)
 
     out = {}
     for key, lines in groups.items():
@@ -316,8 +345,13 @@ def main():
     db = Supabase()
     probe = db.s.get(f"{db.url}/stocks", params={"select": "symbol,share_lines", "limit": "1"}, timeout=30)
     if probe.status_code >= 300:
-        raise SystemExit(f"stocks.share_lines isn't there yet (HTTP {probe.status_code}). "
-                         "Run supabase/migration_share_lines.sql first.")
+        try:
+            why = probe.json().get("message") or probe.text
+        except ValueError:
+            why = probe.text
+        raise SystemExit(f"The database said: {str(why)[:200]} (HTTP {probe.status_code}).\n"
+                         "If that is about share_lines, run migration_share_lines.sql once in the Supabase SQL "
+                         "editor, then run this workflow again.")
 
     have = {r["symbol"] for r in db.select("symbol", {})}
     rows = {}
