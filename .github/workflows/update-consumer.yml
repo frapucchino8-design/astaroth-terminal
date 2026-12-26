@@ -1,0 +1,38 @@
+name: Update consumer debt
+
+# Consumer debt under Public: what US households owe and how much of it is late (the
+# New York Fed's quarterly report), the chance people see of missing a payment (its
+# monthly survey), and the banks' losses, lending standards and loan rates (the
+# Federal Reserve, via FRED). No API key.
+#
+# The report comes out four times a year and the survey once a month, on no fixed day,
+# so it looks every weekday after they'd be out (11:00 in New York).
+# Saves into market_indicators, so migration_indicators.sql (which Fear & Greed
+# already needed) is the only setup.
+on:
+  schedule:
+    - cron: "40 16 * * 1-5"      # 16:40 UTC
+  workflow_dispatch:
+
+concurrency:
+  group: update-consumer
+  cancel-in-progress: true
+
+env:
+  SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+  SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+
+jobs:
+  consumer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: scripts/requirements.txt
+      - run: pip install -r scripts/requirements.txt
+      - name: Household debt, expectations and bank losses
+        run: python scripts/update_consumer.py
