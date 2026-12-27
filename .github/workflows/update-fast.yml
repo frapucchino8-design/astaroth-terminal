@@ -46,8 +46,12 @@ jobs:
   # Every US and Swiss share, through Yahoo's screener: 250 quotes a request, so
   # the whole table is refreshed in about 30 of them. Without this, a stock nobody
   # holds only gets a new price when the four-hourly US job reaches it.
+  # Only by hand for now: update_prices.py also adds the Swiss listings that
+  # update_ch.py leaves out on purpose (268 foreign ones or without a market value
+  # in its first run). Once it no longer does, this can go back on the schedule:
+  # if: ${{ github.event_name == 'schedule' || inputs.what == 'all' || inputs.what == 'prices' }}
   prices:
-    if: ${{ github.event_name == 'schedule' || inputs.what == 'all' || inputs.what == 'prices' }}
+    if: ${{ inputs.what == 'prices' }}
     runs-on: ubuntu-latest
     timeout-minutes: 8
     continue-on-error: true
