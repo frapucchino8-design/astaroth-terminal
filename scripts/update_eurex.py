@@ -18,11 +18,11 @@ What it saves
   without a new trade keeps the row it has. Nothing is ever deleted.
 
   Its own notes, in one row of market_indicators (name 'eurex', which the site
-  doesn't read): the last file it got to, each contract's last price today and the
-  day before, and the ISINs. So each file is read once, and the change in % starts
-  on the second trading day.
+  doesn't read): the last file it got to and the older ones it had no time for, each
+  contract's last price today and the day before, and the ISINs. So each file is read
+  once, and the change in % starts on the second trading day.
 
-    python scripts/update_eurex.py              # everything new since the last run
+    python scripts/update_eurex.py              # what's new since the last run, then what that one left
     python scripts/update_eurex.py --fast       # same, without the weekly look for new ISINs
     python scripts/update_eurex.py --dry-run    # read and print, save nothing
     python scripts/update_eurex.py --probe      # one contract, step by step, save nothing
@@ -79,8 +79,8 @@ LISTED_AS = {"FMDX": "FSMX"}
 product = lambda code: LISTED_AS.get(code, code)
 
 PAUSE = 2.0                 # seconds between requests: the file service starts refusing above 30 a minute
-DEFAULT_DEADLINE = 900      # seconds; the hourly job may take 20 minutes, the 5-minute one passes its own.
-                            # Only a first run needs that long: after it, there are a few new files at a time
+DEFAULT_DEADLINE = 900      # seconds, some 450 files; the hourly job may take 20 minutes, the 5-minute one
+                            # passes its own. GitHub often starts them hours apart, so there's a lot to catch up on
 GIVE_UP_AFTER = 5           # files in a row that can't be read
 _net = {"last": 0.0, "stop": float("inf"), "asked": 0, "why": "", "verbose": False}
 
@@ -118,7 +118,7 @@ def get(url, timeout=20):
             why = f"HTTP {e.code}"
             if e.code == 429:           # too many requests: give it time
                 wait = 20
-            elif e.code < 500:          # not there, or refused: asking again won't help
+            elif e.code in (401, 403, 404, 410):    # not there, or refused: asking again won't help
                 again = False
         except (OSError, http.client.HTTPException) as e:
             why = f"no answer ({type(getattr(e, 'reason', e)).__name__})"
@@ -240,7 +240,7 @@ def read_file(name, wanted, trades, cancelled):
 
 def take(last, trades, cancelled):
     """Brings the notes up to date: last[ISIN] = [time, price, and the same for the last trade
-    of the trading day before]. Returns the ISINs that have a newer trade than they had."""
+    of the trading day before]. Returns the ISINs for which that changed."""
     fresh = set()
     for isin, got in trades.items():
         old = last.get(isin) or [None] * 4
@@ -251,7 +251,7 @@ def take(last, trades, cancelled):
         new = pool[-1]
         before = [t for t in pool if day_of(t[0]) < day_of(new[0])]
         last[isin] = [*new, *(before[-1] if before else (None, None))]
-        if not old[0] or new[0] > old[0]:
+        if last[isin] != old:
             fresh.add(isin)
     return fresh
 
@@ -330,9 +330,12 @@ def main():
         log("SUMMARY: 0 contracts read, 0 saved. The files of the new trading day aren't out yet.")
         return
     newest, upto = max(files), notes.get("upto") or ""
-    todo = sorted((s for s in files if s > upto), reverse=True)
+    unread = [[upto, newest]] + (notes.get("unread") or [])         # after the first file, up to the second
+    todo = sorted((s for s in files if any(a < s <= b for a, b in unread)), reverse=True)
+    new = sum(s > upto for s in todo)
     log(f"Newest file: {newest.replace('T', ' ').replace('_', ':')} UTC. "
-        + (f"{len(todo)} new since the last run." if upto else f"{len(todo)} files on offer, none read before."))
+        + (f"{new} new since the last run" + (f", {len(todo) - new} left over from before." if len(todo) > new else ".")
+           if upto else f"{len(todo)} files on offer, none read before."))
 
     # which contracts to look for
     week_ago = (datetime.now(timezone.utc) - timedelta(days=7)).strftime("%Y-%m-%d")
@@ -351,21 +354,21 @@ def main():
     if unlisted:
         log(f"Not on ESMA's list of {notes['isins_date']}, so not traded at Eurex any more: {', '.join(unlisted)}.")
 
-    # read them, newest first, until every contract has a price
+    # read them, newest first, until every contract has a price; the rest is for the next run
     wanted = {isin for c in front for isin in pairs[product(c)]}
-    trades, cancelled, done, total, failed, in_a_row, why = {}, set(), [], 0, 0, 0, ""
+    trades, cancelled, done, total, failed, in_a_row, why, rest = {}, set(), [], 0, 0, 0, "", ""
     has = lambda isin: any(i not in cancelled for _, _, i in trades.get(isin, []))
     for stamp in todo:
-        if all(has(isin) for isin in front.values()) or in_a_row >= GIVE_UP_AFTER:
+        if in_a_row >= GIVE_UP_AFTER or all(has(isin) for isin in front.values()):
+            rest = stamp
             break
-        if time.monotonic() >= _net["stop"]:
-            log(f"Time's up at the file of {stamp.replace('T', ' ').replace('_', ':')} UTC; the older ones are left out.")
+        n = read_file(files[stamp], wanted, trades, cancelled) if time.monotonic() < _net["stop"] else None
+        if n is None and time.monotonic() >= _net["stop"]:
+            rest = stamp
+            log(f"Time's up at the file of {stamp.replace('T', ' ').replace('_', ':')} UTC; the older ones are for the next run.")
             break
-        n = read_file(files[stamp], wanted, trades, cancelled)
         if n is None:
-            why = _net["why"]
-            if time.monotonic() < _net["stop"]:
-                failed, in_a_row = failed + 1, in_a_row + 1
+            why, failed, in_a_row = _net["why"], failed + 1, in_a_row + 1
             continue
         in_a_row, total = 0, total + n
         done.append(stamp)
@@ -413,7 +416,8 @@ def main():
             db.upsert(rows)
             saved = len(rows)
         if done:
-            notes["upto"] = max(done)
+            notes["upto"] = max([upto, *done])
+            notes["unread"] = [[a, min(b, rest)] for a, b in unread if a < rest and min(b, rest) >= min(files)]
         keep = {isin for two in pairs.values() for isin in two}
         notes["last"] = {isin: t for isin, t in last.items() if isin in keep}
         if json.dumps(notes, sort_keys=True) != was:
