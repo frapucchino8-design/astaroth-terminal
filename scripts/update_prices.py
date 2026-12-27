@@ -29,25 +29,28 @@ def raw(v):
 
 
 def screen_all(query, label):
-    quotes, offset = [], 0
-    while offset < 12000:
+    """Every share the query covers, 250 per page and by ticker. By market value, shares of equal
+    value change places between two pages: one comes twice and another one not at all."""
+    quotes, offset, lost = [], 0, 0
+    while offset < 12000 and lost < 2:
         page = None
         for attempt in range(3):
             try:
-                page = yf.screen(query, offset=offset, size=250, sortField="intradaymarketcap", sortAsc=False) or {}
+                page = yf.screen(query, offset=offset, size=250, sortField="ticker", sortAsc=True) or {}
                 break
             except Exception as e:
                 log(f"  {label}: request failed ({e}); retrying")
                 time.sleep(10 * (attempt + 1))
-        if page is None:
-            break
+        if page is None:                                   # one page lost is no reason to drop the rest
+            lost, offset = lost + 1, offset + 250
+            continue
         batch = page.get("quotes") or []
         quotes += batch
         if len(batch) < 250:
             break
         offset += 250
         time.sleep(0.5)
-    log(f"{label}: {len(quotes)} quotes from Yahoo.")
+    log(f"{label}: {len(quotes)} quotes from Yahoo" + (f", {lost} pages without an answer." if lost else "."))
     return quotes
 
 
@@ -129,6 +132,7 @@ def main():
 
     if not rows:
         raise SystemExit("Yahoo returned no usable quotes, so nothing was updated.")
+    rows = list({r["symbol"]: r for r in rows}.values())   # the database refuses the same share twice in one go
     db.upsert(rows)
     log(f"Updated prices for {len(rows)} of {len(existing)} instruments.")
 
