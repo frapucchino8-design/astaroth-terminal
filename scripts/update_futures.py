@@ -169,7 +169,9 @@ def main():
 
     # Housekeeping only on the full nightly run — the fast path never prunes.
     if not args.limit and not args.fast:
-        gone = db.delete_asset_class("future", {r[0] for r in FUTURES})
+        # The Eurex contracts belong to update_eurex.py: they aren't on this list, but they stay.
+        eurex = {r["symbol"] for r in db.select("symbol", {"asset_class": "eq.future", "exchange": "eq.EUREX"})}
+        gone = db.delete_asset_class("future", {r[0] for r in FUTURES} | eurex)
         if gone:
             log(f"Removed {gone} futures no longer on the list.")
 
