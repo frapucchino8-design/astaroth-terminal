@@ -4,6 +4,7 @@ name: Update Fed
 # every outright purchase and sale, daily repo and reverse repo, the Treasury's
 # account at the Fed, total assets, reserves and M2. And the next FOMC decision
 # for the countdown in the top bar, with the odds from fed funds futures.
+# Also the FOMC dot plot from each quarterly Summary of Economic Projections.
 # From the New York Fed, the US Treasury, the Federal Reserve Board, FRED and
 # Yahoo Finance. No API key.
 #

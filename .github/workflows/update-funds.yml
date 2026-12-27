@@ -1,4 +1,10 @@
-name: Update ETFs and futures
+name: Update REITs
+
+# FFO and AFFO for REITs. The ETF and futures half of this workflow was removed:
+# update-markets.yml now runs update_etfs.py and update_futures.py every hour, so
+# update_funds.py was doing the same work a second time every weeknight. It also
+# deleted every fund Yahoo gave no answer for: 4,274 of them in the night of
+# 26 December 2026. Don't put it back without changing that.
 
 on:
   schedule:
@@ -7,13 +13,13 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: funds
+  group: reits
   cancel-in-progress: false
 
 jobs:
-  funds:
+  reits:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -22,18 +28,9 @@ jobs:
           cache: pip
           cache-dependency-path: scripts/requirements.txt
       - run: pip install -r scripts/requirements.txt
-      - name: Update ETFs and futures
-        run: python scripts/update_funds.py --budget-minutes 90
-        env:
-          FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
       # FFO/AFFO only move once a quarter, so a short budget each night is plenty:
       # it works oldest-first and comes back round to everything within a week.
-      # always() so a failure in the ETF step above doesn't skip this one — they are
-      # independent, and both work oldest-first, so a partial run is never wasted.
       - name: Rebuild REIT FFO and AFFO
-        if: always()
         run: python scripts/update_reits.py --budget-minutes 20
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}

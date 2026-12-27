@@ -1,13 +1,16 @@
 name: Update price history
 
-# Weekly closes going back twenty years, for the indices, everything in a vault
-# or portfolio, and the 200 largest instruments. The first run loads the full
-# history (a few minutes); after that each run only adds the latest weeks.
+# Two layers for the charts:
+#   • weekly closes back twenty years (Compare, backtest lab, 1Y+ ranges), and
+#   • daily closes for the last year, so short ranges show the real recent moves.
+# The weekly layer covers the indices, everything in a vault or portfolio, and the
+# 200 largest names; the daily layer the indices and what people hold. Both only
+# add what is new, so this runs on weekdays, after the US close, not just weekly.
 #
 # Needs supabase/migration_history.sql to have been run once.
 on:
   schedule:
-    - cron: "41 07 * * 6"       # Saturday 07:41 UTC, after the week has closed
+    - cron: "41 23 * * 1-5"      # weekdays 23:41 UTC, after the US close
   workflow_dispatch:
     inputs:
       full:
@@ -24,8 +27,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
