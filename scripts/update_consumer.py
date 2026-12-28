@@ -7,6 +7,9 @@ Everything is keyless:
             Credit (a sample of Equifax credit reports): balances by kind of loan, the share
             90 or more days late, the share that newly became late, by age and by state, and
             new foreclosures and bankruptcies.
+  NY Fed    the yearly file with every state, out each February for the end of the year
+            before: the share 90 or more days late and the dollars owed a person, for
+            cards, cars, student loans and mortgages.
   NY Fed    the Survey of Consumer Expectations, monthly: the chance people give themselves
             of missing a minimum debt payment in the next three months, by age and income;
             the chance of losing their job; and whether credit will get harder to get.
@@ -31,6 +34,7 @@ import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -42,6 +46,7 @@ _UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 NYFED = "https://www.newyorkfed.org"
 HHDC = NYFED + "/microeconomics/hhdc"
 HHDC_FILE = NYFED + "/medialibrary/interactives/householdcredit/data/xls/hhd_c_report_{y}q{q}.xlsx"
+AREA_FILE = NYFED + "/medialibrary/interactives/householdcredit/data/xls/area_report_by_year.xlsx"
 SCE_FILE = NYFED + "/medialibrary/interactives/sce/sce/downloads/data/frbny-sce-data.xlsx"
 FRED_CSV = "https://fred.stlouisfed.org/graph/fredgraph.csv?id="
 
@@ -49,6 +54,10 @@ FRED_CSV = "https://fred.stlouisfed.org/graph/fredgraph.csv?id="
 KIND = {"mortgage": "mort", "he revolving": "heloc", "heloc": "heloc", "auto loan": "auto", "auto": "auto", "auto loans": "auto",
         "credit card": "card", "cc": "card", "student loan": "stud", "student loans": "stud", "other": "oth", "total": "all", "all": "all"}
 KINDS = ["mort", "heloc", "auto", "card", "stud", "oth", "all"]
+# the yearly state file: our name → its sheet of dollars owed a person; the same with _delinq is the share 90 or more days late
+AREA = {"card": "creditcard", "auto": "auto", "stud": "studentloan", "mort": "mortgage"}
+STATES = ("AK AL AR AZ CA CO CT DC DE FL GA HI IA ID IL IN KS KY LA MA MD ME MI MN MO MS MT NC ND NE NH NJ NM NV NY OH OK OR PA RI "
+          "SC SD TN TX UT VA VT WA WI WV WY").split()
 # FRED series: our name → (its id, how often, first year kept)
 FRED = {
     "co_card": ("CORCCACBS", "q", 1991), "dq_card": ("DRCCLACBS", "q", 1991), "dq_cons": ("DRCLACBS", "q", 1991), "co_cons": ("CORCACBS", "q", 1991),
@@ -242,6 +251,53 @@ def household():
     return out
 
 
+# ------------------------------------------------------ every state, once a year --
+def area_url():
+    """The yearly state file under its usual name; failing that, as the report's pages link it."""
+    yield AREA_FILE
+    for page in (HHDC, HHDC + "/background.html"):
+        for u in re.findall(r"""href=["']([^"']*area_report[^"']*\.xlsx)""", (get(page) or b"").decode("utf-8", "replace"), re.I):
+            u = urllib.parse.urljoin(page, u)
+            if u != AREA_FILE and u.startswith(NYFED + "/"):
+                yield u
+
+
+def states():
+    """The newest year in it, 'US' and the states, and for each kind of debt four lists in that
+    order: the share 90+ days late, the same a year before, dollars owed a person, a year before."""
+    raw = next((r for r in map(get, area_url()) if r and r[:2] == b"PK"), None)
+    if not raw:
+        return None
+    b = Book(raw)
+
+    def sheet(name):
+        rows = b.rows(name)
+        i = next((i for i, r in enumerate(rows) if str(r[0] or "").strip().lower() == "state"), None)
+        if i is None:
+            return {}, {}
+        at = {str(h or "").strip(): j for j, h in enumerate(rows[i])}
+        return ({int(h[3:]): j for h, j in at.items() if re.fullmatch(r"Q4_\d{4}", h)},
+                {"US" if str(r[0]).strip() == "allUS" else str(r[0]).strip(): r for r in rows[i + 1:] if r[0]})
+
+    late = {k: sheet(n + "_delinq") for k, n in AREA.items()}
+    owed = {k: sheet(n) for k, n in AREA.items()}
+    years = set.intersection(*(set(at) for T in (late, owed) for at, _ in T.values()))
+    y, names = max(years, default=0), ["US"] + STATES
+    out = {"y": y, "s": names}
+    for k in AREA:
+        out[k] = []
+        for (at, row), d in ((late[k], 2), (owed[k], 0)):
+            for yr in (y, y - 1):
+                i = at.get(yr)
+                v = [num(row[s][i]) if i is not None and s in row and i < len(row[s]) else None for s in names]
+                out[k].append([None if x is None else round(x, d) if d else int(round(x)) for x in v])
+    # every state there, shares in percent and debts in dollars — or better last year's than wrong ones
+    if any(None in v for k in AREA for v in out[k]) or not all(1 < x < 60 for x in out["card"][0]) or not all(x > 1000 for x in out["mort"][2]):
+        log("  The yearly state file doesn't look like it used to.")
+        return None
+    return out
+
+
 # ------------------------------------------------- the survey of expectations --
 def expectations():
     raw = get(SCE_FILE)
@@ -317,7 +373,7 @@ def main():
         old = previous(db)
 
     parts = {}
-    for name, fn in (("hh", household), ("sce", expectations)):
+    for name, fn in (("hh", household), ("sce", expectations), ("area", states)):
         try:
             parts[name] = fn()
         except (KeyError, IndexError, TypeError, ValueError, zipfile.BadZipFile, ET.ParseError) as e:
@@ -330,15 +386,17 @@ def main():
         got = came[k] or (old.get("banks") or {}).get(k)
         if got:
             banks[k] = got
-    fresh = any(parts.values())
+    fresh = parts["hh"] or parts["sce"]
     hh, sce = parts["hh"] or old.get("hh"), parts["sce"] or old.get("sce")
+    area = max((a for a in (parts["area"], old.get("area")) if a), key=lambda a: a["y"], default=None)      # never back a year
     if not hh:
         raise SystemExit("The household debt report didn't come back — leaving the stored figures in place.")
     if not fresh:
         log("Neither New York Fed file came back: keeping their last figures.")
     log(f"Household debt to {hh['q'][-1]}, expectations to {sce['m'][-1] if sce else 'nothing'}, {len(banks)} of {len(FRED)} bank series.")
+    log(f"States at the end of {area['y']}{'' if area is parts['area'] else ' (from the last run)'}: {len(area['s']) - 1} of them." if area else "No state figures yet.")
 
-    extra = {"at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%MZ"), "hh": hh, "sce": sce, "banks": banks,
+    extra = {"at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%MZ"), "hh": hh, "sce": sce, "area": area, "banks": banks,
              "source": "New York Fed Consumer Credit Panel/Equifax; Survey of Consumer Expectations, New York Fed; Federal Reserve Board via FRED"}
     if args.dry:
         print(json.dumps(extra, separators=(",", ":")))
