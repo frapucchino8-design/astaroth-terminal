@@ -2,8 +2,11 @@
 
 Fills the price_history table (run supabase/migration_history.sql once first).
 The website reads it for the Compare block, the backtest lab, strategies and
-the returns spreadsheet on each stock page. Anything not in the table keeps an
-illustrative history on the site, so this can grow over time.
+the longer charts. Anything not in the table keeps an illustrative history on the
+site, so this can grow over time.
+
+The closes are plain ones: splits are worked in, dividends are not. The website adds
+the dividends itself, so closes that already had them in would count them twice.
 
 What it covers, in this order:
   1. the major indices (S&P 500, Nasdaq 100, Dow, Russell 2000, SMI, Euro Stoxx 50,
@@ -14,7 +17,9 @@ What it covers, in this order:
 The first run fetches the full twenty years. After that it only asks Yahoo for
 the weeks since the last stored date (minus a two-week overlap, so a late
 correction gets picked up). Weekly bars keep the table small: about 1,040 rows
-per symbol for twenty years.
+per symbol for twenty years. When a stock splits, its stored closes are on another
+scale than the new ones, so every one of them is loaded again; --full does that for
+everything in the table. Nothing is ever deleted.
 
 Any failure prints a single-line reason prefixed with "FATAL:" before exiting.
 """
@@ -100,27 +105,25 @@ def last_dates(db):
 
 
 def yahoo_symbol(s):
-    """Class shares are BRK.B in the database but BRK-B on Yahoo."""
-    return re.sub(r"^([A-Z]+)\.([A-Z])$", r"\1-\2", s)
-
-
-def fetch_weekly(symbols, start):
-    """{symbol: [(date, close), ...]} of weekly closes from `start`."""
-    return fetch_closes(symbols, start, "1wk")
+    """Class shares are BRK.B in the database but BRK-B on Yahoo. (.L and .F are London and Frankfurt.)"""
+    return re.sub(r"^([A-Z]+)\.([A-EG-KM-Z])$", r"\1-\2", s)
 
 
 def fetch_closes(symbols, start, interval):
-    """{symbol: [(date, close), ...]} of closes at `interval` ("1wk" or "1d") from `start`."""
-    out = {}
+    """Closes at `interval` ("1wk" or "1d") from `start`, {symbol: {date: close}}, and the symbols that split since.
+
+    auto_adjust=False gives the plain close. Without it yfinance takes every later dividend out of it.
+    """
+    out, split = {}, set()
     ysyms = {s: yahoo_symbol(s) for s in symbols}
     try:
         df = yf.download(" ".join(ysyms.values()), start=start.isoformat(), interval=interval,
-                         progress=False, group_by="ticker", threads=True, auto_adjust=True)
+                         progress=False, group_by="ticker", threads=True, auto_adjust=False, actions=True)
     except Exception as e:
         log(f"  download failed for {len(symbols)} tickers: {e}")
-        return out
+        return out, split
     if df is None or df.empty:
-        return out
+        return out, split
     for s in symbols:
         try:
             try:
@@ -135,14 +138,72 @@ def fetch_closes(symbols, start, interval):
             closes = closes.dropna()
         except (KeyError, ValueError):
             continue
-        pts = []
+        pts = {}
         for ts, v in closes.items():
             v = float(v)
             if v > 0 and v == v:
-                pts.append((ts.date(), round(v, 6)))
-        if pts:
-            out[s] = pts
-    return out
+                pts[ts.date()] = round(v, 6)
+        if not pts:
+            continue
+        out[s] = pts
+        try:
+            splits = col["Stock Splits"]
+            if hasattr(splits, "columns"):
+                splits = splits.iloc[:, 0]
+            if any(float(v) > 0 and float(v) != 1 for v in splits.dropna()):
+                split.add(s)
+        except (KeyError, ValueError):
+            pass
+    return out, split
+
+
+def stored(db, symbol):
+    """What the table has for one symbol: {date: close}."""
+    rows = get_all(db, "price_history", {"select": "d,close", "symbol": f"eq.{symbol}", "order": "d"})
+    return {date.fromisoformat(r["d"]): float(r["close"]) for r in rows if r.get("close") is not None}
+
+
+def daily_since(days):
+    """The day from which there's a close for every day (the weekly ones are seven days apart), or None."""
+    days = sorted(days)
+    return next((a for a, b in zip(days, days[4:]) if (b - a).days < 10), None)
+
+
+def load_again(db, symbols, full_start):
+    """Every close of these symbols once more, the weekly and the daily ones, so that all of them are on the same scale.
+
+    Returns the symbols that Yahoo didn't have (they keep what they had), how many rows were written, and
+    {symbol: (date, before, now)} of the oldest close wherever that changed.
+    """
+    old = {s: stored(db, s) for s in symbols}
+    since = {s: daily_since(old[s]) for s in symbols}
+    first = min([full_start] + [min(o) for o in old.values() if o])
+    weekly, _ = fetch_closes(symbols, first, "1wk")
+    with_days = [s for s in symbols if since[s]]
+    daily = fetch_closes(with_days, min(since[s] for s in with_days), "1d")[0] if with_days else {}
+    missed, rows, changed = [], [], {}
+    for s in symbols:
+        if s not in weekly or (since[s] and s not in daily):
+            missed.append(s)
+            continue
+        new = dict(weekly[s])
+        if since[s]:
+            new.update({d: v for d, v in daily[s].items() if d >= since[s]})
+        both = sorted(d for d in old[s] if d in new)
+        if len(both) < 0.8 * len(old[s]):          # only a part of it came: not enough to go by
+            missed.append(s)
+            continue
+        # a stored day that Yahoo doesn't list any more moves along with the nearest one it does
+        for d in old[s]:
+            if d not in new:
+                near = min(both, key=lambda x: abs((x - d).days))
+                new[d] = round(old[s][d] * new[near] / old[s][near], 6)
+        if both and abs(new[both[0]] / old[s][both[0]] - 1) > 0.002:
+            changed[s] = (both[0], old[s][both[0]], new[both[0]])
+        rows += [{"symbol": s, "d": d.isoformat(), "close": v} for d, v in sorted(new.items())]
+    if rows:
+        upsert_history(db, rows)
+    return missed, len(rows), changed
 
 
 def upsert_history(db, rows):
@@ -173,7 +234,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--top", type=int, default=200, help="Also cover the N largest instruments (default 200, 0 = none).")
     ap.add_argument("--only", default="", help="Comma-separated symbols to (re)load, nothing else.")
-    ap.add_argument("--full", action="store_true", help="Ignore what's stored and fetch the full twenty years.")
+    ap.add_argument("--full", action="store_true", help="Load every close in the table again, all twenty years.")
     ap.add_argument("--deadline", type=float, default=0, help="Seconds before stopping cleanly.")
     args = ap.parse_args()
     started = time.monotonic()
@@ -194,12 +255,22 @@ def main():
         symbols = list(dict.fromkeys(BENCHMARKS + sorted(held) + top))
         log(f"{len(symbols)} symbols: {len(BENCHMARKS)} indices, {len(held)} held, {len(top)} largest.")
 
+    # What has to be loaded again in full. With --full that's all that is stored, also what is no longer
+    # among the largest: whatever was left out would stay on the old scale.
+    again = []
+    if args.full:
+        if not args.only:
+            symbols = list(dict.fromkeys(symbols + sorted(have)))
+        again = [s for s in symbols if s in have]
+
     today = date.today()
     full_start = today - timedelta(days=int(365.25 * YEARS))
     # Group by start date so one yfinance call covers many tickers.
     groups = {}
     for s in symbols:
-        last = None if args.full else have.get(s)
+        if s in again:
+            continue
+        last = have.get(s)
         start = full_start if last is None else max(full_start, last - timedelta(days=OVERLAP_DAYS))
         groups.setdefault(start, []).append(s)
 
@@ -210,19 +281,15 @@ def main():
                 log(f"Deadline reached — stopping after {done} symbols. The next run carries on.")
                 break
             part = syms[i:i + CHUNK]
-            got = fetch_weekly(part, start)
-            rows, seen = [], set()
+            got, split = fetch_closes(part, start, "1wk")
+            rows = []
             for s in part:
-                pts = got.get(s)
-                if not pts:
+                if s not in got:
                     empty.append(s)
-                    continue
-                for d, v in pts:
-                    key = (s, d)
-                    if key in seen:          # a duplicate week would make the upsert fail
-                        continue
-                    seen.add(key)
-                    rows.append({"symbol": s, "d": d.isoformat(), "close": v})
+                elif s in split and s in have:
+                    again.append(s)          # nothing is written yet, so a run that ends early finds the split again
+                else:
+                    rows += [{"symbol": s, "d": d.isoformat(), "close": v} for d, v in got[s].items()]
             if rows:
                 upsert_history(db, rows)
             total_rows += len(rows)
@@ -230,20 +297,51 @@ def main():
             log(f"  {done}/{len(symbols)} symbols · {total_rows:,} rows written")
             time.sleep(1)
 
+    # Everything of the ones that have to be loaded again. Yahoo sometimes leaves a few out: those are asked for once more.
+    left, moved = again, {}
+    for attempt in range(3):
+        if not left or out_of_time():
+            break
+        if attempt:
+            time.sleep(20)
+        todo, left = left, []
+        for i in range(0, len(todo), CHUNK):
+            part = todo[i:i + CHUNK]
+            if out_of_time():
+                left += part
+                continue
+            missed, n, changed = load_again(db, part, full_start)
+            left += missed
+            moved.update(changed)
+            total_rows += n
+            done += len(part) - len(missed)
+            log(f"  {len(part) - len(missed)} of {len(part)} loaded again in full · {total_rows:,} rows written")
+            time.sleep(1)
+    if again:
+        log(f"Loaded again in full: {len(again) - len(left)} of {len(again)} symbols; the closes of {len(moved)} changed.")
+        known = set(BENCHMARKS + (top_symbols(db, 25) if not args.only else []))
+        for s in sorted(known & set(moved))[:12]:
+            d, a, b = moved[s]
+            log(f"    {s} on {d}: {a:,.2f} -> {b:,.2f}")
+        if left:
+            log(f"  Still as they were (Yahoo didn't have them, or the time was up): {len(left)}")
+        if args.full and len(left) == len(again):
+            die("None of the stored symbols could be loaded again, so nothing has changed. Yahoo may be "
+                "blocking the runner. Try again in an hour.")
+
     # Daily closes for the last year, for the indices and everything people hold. The
     # weekly bars above are dated the Monday a week starts, which makes short windows
     # (a portfolio bought a few weeks ago against the S&P 500) come out flat or late.
     if not args.only and not out_of_time():
-        daily_syms = list(dict.fromkeys(BENCHMARKS + sorted(held)))
+        daily_syms = [s for s in dict.fromkeys(BENCHMARKS + sorted(held)) if s not in left]
         daily_start = today - timedelta(days=400)
         daily_rows = 0
         for i in range(0, len(daily_syms), CHUNK):
             if out_of_time():
                 break
             part = daily_syms[i:i + CHUNK]
-            got = fetch_closes(part, daily_start, "1d")
-            rows = [{"symbol": s, "d": d.isoformat(), "close": v}
-                    for s in part for d, v in dict(got.get(s) or []).items()]
+            got, _ = fetch_closes(part, daily_start, "1d")
+            rows = [{"symbol": s, "d": d.isoformat(), "close": v} for s in part for d, v in got.get(s, {}).items()]
             if rows:
                 upsert_history(db, rows)
             daily_rows += len(rows)
