@@ -42,6 +42,10 @@ CHUNK = 40          # tickers per yfinance call
 UPSERT = 1000       # rows per POST
 
 
+# The bond yields in the same table ("US-10Y") come from update_bonds.py, not from Yahoo.
+BOND = re.compile(r"-\d+[MY]$")
+
+
 def die(reason):
     log("")
     log("=" * 68)
@@ -169,6 +173,21 @@ def daily_since(days):
     return next((a for a, b in zip(days, days[4:]) if (b - a).days < 10), None)
 
 
+def with_mondays(days):
+    """Daily closes, with the Mondays without trading filled in: they get the close before them.
+
+    The weekly bars are dated Mondays, so on such a Monday the week's last close would stay in the table.
+    """
+    out, order = dict(days), sorted(days)
+    before = None
+    for d in order:
+        monday = d - timedelta(days=d.weekday())
+        if before and before < monday and monday not in days:
+            out[monday] = days[before]
+        before = d
+    return out
+
+
 def load_again(db, symbols, full_start):
     """Every close of these symbols once more, the weekly and the daily ones, so that all of them are on the same scale.
 
@@ -180,7 +199,9 @@ def load_again(db, symbols, full_start):
     first = min([full_start] + [min(o) for o in old.values() if o])
     weekly, _ = fetch_closes(symbols, first, "1wk")
     with_days = [s for s in symbols if since[s]]
-    daily = fetch_closes(with_days, min(since[s] for s in with_days), "1d")[0] if with_days else {}
+    daily = {}
+    if with_days:
+        daily = fetch_closes(with_days, min(since[s] for s in with_days) - timedelta(days=10), "1d")[0]
     missed, rows, changed = [], [], {}
     for s in symbols:
         if s not in weekly or (since[s] and s not in daily):
@@ -188,7 +209,7 @@ def load_again(db, symbols, full_start):
             continue
         new = dict(weekly[s])
         if since[s]:
-            new.update({d: v for d, v in daily[s].items() if d >= since[s]})
+            new.update({d: v for d, v in with_mondays(daily[s]).items() if d >= since[s]})
         both = sorted(d for d in old[s] if d in new)
         if len(both) < 0.8 * len(old[s]):          # only a part of it came: not enough to go by
             missed.append(s)
@@ -260,7 +281,7 @@ def main():
     again = []
     if args.full:
         if not args.only:
-            symbols = list(dict.fromkeys(symbols + sorted(have)))
+            symbols = list(dict.fromkeys(symbols + sorted(s for s in have if not BOND.search(s))))
         again = [s for s in symbols if s in have]
 
     today = date.today()
@@ -341,7 +362,8 @@ def main():
                 break
             part = daily_syms[i:i + CHUNK]
             got, _ = fetch_closes(part, daily_start, "1d")
-            rows = [{"symbol": s, "d": d.isoformat(), "close": v} for s in part for d, v in got.get(s, {}).items()]
+            rows = [{"symbol": s, "d": d.isoformat(), "close": v} for s in part
+                    for d, v in with_mondays(got.get(s, {})).items()]
             if rows:
                 upsert_history(db, rows)
             daily_rows += len(rows)
