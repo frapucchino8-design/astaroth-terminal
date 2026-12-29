@@ -1,5 +1,5 @@
 """Inflation for the Government bonds page under Public: how much higher prices
-are than a year earlier in each of the 15 countries whose yield curves are
+are than a year earlier in each of the 16 countries whose yield curves are
 there, month by month, plus core inflation (without food and energy) where the
 country publishes it.
 
@@ -16,6 +16,9 @@ Everything is keyless:
         the OECD hasn't caught up yet. October 2025 was never collected (the
         2025 shutdown), so a year-on-year figure for October 2026 can't be
         worked out from it and is left out rather than guessed.
+  DGBAS nstatdb.dgbas.gov.tw — Taiwan, which the OECD's tables leave out: the
+        consumer price index from its own statistics office. Its core rate
+        leaves out fruit, vegetables and energy.
 
 Whatever fails is kept from the last run, and the rest still saves.
 
@@ -50,6 +53,8 @@ COUNTRIES = {
     "AUS": "Australia", "CHN": "China", "IND": "India", "KOR": "South Korea", "BRA": "Brazil",
 }
 KINDS = {"_T": "all", "_TXCP01_NRG": "core"}     # all items; without food and energy
+DGBAS = "https://nstatdb.dgbas.gov.tw/dgbasall/webMain.aspx?sdmx/{table}/{item}.1.1.M&startTime={start}&endTime={end}"
+TAIWAN = {"all": ("A030101015", 1), "core": ("A030103015", 3)}      # table and line of each index
 
 
 def log(msg):
@@ -141,6 +146,27 @@ def bls_us(start_year):
     return out
 
 
+def taiwan(start_year):
+    """All-items and core for Taiwan, % on a year earlier, worked out from the index."""
+    out = {}
+    for kind, (table, item) in TAIWAN.items():
+        r = _get(DGBAS.format(table=table, item=item, start=f"{start_year - 1}-01", end=f"{dt.date.today():%Y-%m}"), timeout=40)
+        if r is None:
+            continue
+        try:
+            d = json.loads(r.content.decode("utf-8-sig"))["data"]
+            months = [v["id"] for v in d["structure"]["dimensions"]["observation"][0]["values"]]       # "2026-M11"
+            seen = next(iter(d["dataSets"][0]["series"].values()))["observations"]
+            idx = {f"{m[:4]}-{int(m.split('M')[1]):02d}": float(seen[str(i)][0]) for i, m in enumerate(months)
+                   if (seen.get(str(i)) or [None])[0]}
+        except (ValueError, KeyError, IndexError, StopIteration, TypeError) as e:
+            log(f"  Taiwan {kind}: {type(e).__name__}")
+            continue
+        out[kind] = {m: round((v / idx[p] - 1) * 100, 2) for m, v in idx.items()
+                     for p in [f"{int(m[:4]) - 1}{m[4:]}"] if p in idx}
+    return {k: v for k, v in out.items() if v}
+
+
 def previous(db):
     try:
         r = db.s.get(f"{db.url}/market_indicators", params={"name": "eq.inflation", "select": "extra"}, timeout=30)
@@ -169,6 +195,11 @@ def main():
         if new:
             log(f"  US {kind}: added {', '.join(sorted(new))} from BLS.")
 
+    log("DGBAS (Taiwan) …")
+    tw = taiwan(today.year - args.years)
+    if tw:
+        got["Taiwan"] = tw
+
     db = None
     old = {}
     if not args.dry:
@@ -177,7 +208,7 @@ def main():
         old = (previous(db).get("countries") or {})
 
     countries = {}
-    for iso, reg in COUNTRIES.items():
+    for iso, reg in {**COUNTRIES, "TWN": "Taiwan"}.items():
         series = got.get(reg) or {}
         entry = {"iso": iso}
         for kind in ("all", "core"):
@@ -193,13 +224,13 @@ def main():
             else:
                 log(f"  {reg}: nothing yet.")
             continue
-        entry["src"] = "OECD" + (" · BLS" if reg == "US" and us else "")
+        entry["src"] = "DGBAS" if reg == "Taiwan" else "OECD" + (" · BLS" if reg == "US" and us else "")
         countries[reg] = entry
         log(f"  {reg}: {entry['all']['v']}% in {entry['all']['p']}" + (f", core {entry['core']['v']}%" if "core" in entry else ""))
 
     if not countries:
         raise SystemExit("No inflation figures came back — leaving the stored ones in place.")
-    extra = {"countries": countries, "source": "OECD consumer price indices; US Bureau of Labor Statistics"}
+    extra = {"countries": countries, "source": "OECD consumer price indices; US Bureau of Labor Statistics; Taiwan's statistics office (DGBAS)"}
     if args.dry:
         print(json.dumps(extra, separators=(",", ":")))
         return

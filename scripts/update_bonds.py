@@ -12,7 +12,7 @@ Each maturity is one row in the stocks table with asset_class 'bond':
 No migration is needed: 'bond' is already in the asset_class constraint that
 migration_asset_classes.sql installs, and every column above already exists.
 
-Two sources:
+Where they come from:
 
   Treasury  the official US Daily Par Yield Curve — the whole curve (1M … 30Y)
             in one request, no key. The primary US source.
@@ -21,6 +21,8 @@ Two sources:
   CNBC      whole government curves for 14 other countries (Switzerland,
             Germany, the UK, Japan, France, Italy, Spain, Canada, Australia,
             China, India, Brazil …), keyless. The primary non-US source.
+  Taipei    Taiwan, which CNBC doesn't carry: the Taipei Exchange, where its
+            bonds trade, publishes the day's curve as a small Excel file.
   FRED      10-year benchmarks, keyless CSV — only a fallback now, since that
             endpoint times out from CI runners.
 
@@ -39,12 +41,16 @@ import argparse
 import csv
 import datetime as dt
 import io
+import re
+import struct
 import time
+from concurrent.futures import ThreadPoolExecutor
 import xml.etree.ElementTree as ET
 
 import requests
 
 from common import Supabase, log, now_iso, num
+from xls_cells import cells
 
 # ---------------------------------------------------------------------------
 # Yahoo: the four US Treasury yield indices. Yahoo quotes these as the yield
@@ -450,6 +456,122 @@ def from_cnbc(years, want_history):
 
 
 # ---------------------------------------------------------------------------
+# Taiwan
+# ---------------------------------------------------------------------------
+# One .xls a day, back to 2005, with the benchmark bond of each length. A length nobody
+# traded that day keeps its last yield, so a change of zero is normal here.
+TPEX = "https://www.tpex.org.tw"
+TPEX_HEADERS = {"User-Agent": "data-reader/1.0"}
+TPEX_MATS = {2: "2Y", 5: "5Y", 10: "10Y", 20: "20Y", 30: "30Y"}
+TPEX_SECONDS = 420                    # the first run fetches five years of weeks, later ones only what's missing
+
+
+def _tpex_month(day):
+    """{date: where that day's curve is} for the month a day falls in."""
+    params = {"date": day.strftime("%Y/%m/01"), "fileCode": "Curve", "response": "json"}
+    try:
+        r = requests.get(f"{TPEX}/www/zh-tw/bond/govDaily2", params=params, headers=TPEX_HEADERS, timeout=30)
+        rows = ((r.json().get("tables") or [{}])[0].get("data") or []) if r.status_code == 200 else []
+    except (requests.RequestException, ValueError) as e:
+        log(f"  Taipei Exchange, {day:%B %Y}: {e.__class__.__name__}")
+        return {}
+    out = {}
+    for row in rows:
+        try:
+            y, m, d = (int(x) for x in row[0].split("/"))        # years count from 1911: 115 is 2026
+            out[dt.date(y + 1911, m, d)] = row[1]
+        except (ValueError, IndexError, AttributeError):
+            continue
+    return out
+
+
+def _tpex_curve(path):
+    """{"10Y": 1.919, …} from one day's file."""
+    try:
+        r = requests.get(TPEX + path, headers=TPEX_HEADERS, timeout=30)
+        c = cells(r.content) if r.status_code == 200 else {}
+    except (requests.RequestException, ValueError, KeyError, IndexError, struct.error):
+        return {}
+    out = {}
+    for (sheet, row, col), v in c.items():
+        m = re.match(r"(\d+)年", v) if col == 1 and isinstance(v, str) else None
+        y = c.get((sheet, row, 2)) if m else None
+        if m and int(m[1]) in TPEX_MATS and isinstance(y, float) and -2 < y < 20:
+            out[TPEX_MATS[int(m[1])]] = round(y, 4)
+    return out
+
+
+def _tpex_stored(db, start):
+    """What price_history already has: {"10Y": {date: yield}}."""
+    out, names = {}, {symbol_for("Taiwan", lab): lab for lab in TPEX_MATS.values()}
+    for symbol, lab in names.items():
+        try:
+            r = db.s.get(f"{db.url}/price_history", timeout=30, params={
+                "select": "d,close", "symbol": f"eq.{symbol}", "d": f"gte.{start.isoformat()}", "order": "d", "limit": 1000})
+            rows = r.json() if r.status_code == 200 else []
+        except (requests.RequestException, ValueError):
+            rows = []
+        out[lab] = {dt.date.fromisoformat(x["d"][:10]): float(x["close"]) for x in rows if x.get("close") is not None}
+    return out
+
+
+def from_tpex(db, years, want_history):
+    """[(row, [(date, yield)])] for Taiwan's curve, 2 to 30 years."""
+    today, began = dt.date.today(), time.monotonic()
+    start = today - dt.timedelta(days=int(years * 365.25))
+    before = lambda month: (month - dt.timedelta(days=1)).replace(day=1)
+    this_month = today.replace(day=1)
+    days = _tpex_month(today)
+    if len(days) < 2:                                            # the first days of a month
+        days.update(_tpex_month(before(this_month)))
+    curves = [(d, _tpex_curve(days[d])) for d in sorted(days)[-2:]]
+    curves = [(d, c) for d, c in curves if c]
+    if not curves:
+        log("  Taipei Exchange: nothing came back")
+        return []
+    stored = _tpex_stored(db, start)
+    fresh = {lab: {} for lab in TPEX_MATS.values()}
+    if want_history:                                             # a day a week, for the weeks that aren't stored yet
+        week = lambda d: d.isocalendar()[:2]
+        have, months, month = {week(d) for d in stored["10Y"]}, [], this_month
+        while month >= start.replace(day=1):
+            span = (month + dt.timedelta(days=i) for i in range(31))
+            if any(week(d) not in have for d in span if d.month == month.month and start <= d <= today and d.weekday() < 5):
+                months.append(month)
+            month = before(month)
+        n = 0
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for i in range(0, len(months), 4):                   # the newest first, in case the time runs out
+                if time.monotonic() - began > TPEX_SECONDS:
+                    log("  Taipei Exchange: out of time, the next run goes on from here")
+                    break
+                listed, pick = {}, {}
+                for got in pool.map(_tpex_month, months[i:i + 4]):
+                    listed.update(got)
+                for d in sorted(listed):
+                    if d >= start and week(d) not in have:
+                        pick.setdefault(week(d), d)
+                for (w, d), c in zip(pick.items(), pool.map(lambda d: _tpex_curve(listed[d]), pick.values())):
+                    if c:
+                        have.add(w)
+                        n += 1
+                        for lab, v in c.items():
+                            fresh[lab][d] = v
+        log(f"  Taipei Exchange: {n} more weeks of history")
+    latest_day, latest = curves[-1]
+    prev = curves[0][1] if len(curves) > 1 else {}
+    out = []
+    for lab, v in sorted(latest.items(), key=lambda x: int(x[0][:-1])):
+        seen = {**stored[lab], **fresh[lab], latest_day: v}
+        year_ago = [y for d, y in seen.items() if (today - d).days <= 366]
+        out.append((row_for("Taiwan", "Taiwan", "TWD", lab, v, v - prev[lab] if lab in prev else None,
+                            max(year_ago) if len(year_ago) > 40 else None, min(year_ago) if len(year_ago) > 40 else None),
+                    sorted(fresh[lab].items())))
+    log(f"  Taipei Exchange: {len(out)} maturities, {latest_day}")
+    return out
+
+
+# ---------------------------------------------------------------------------
 # History
 # ---------------------------------------------------------------------------
 def write_history(db, series):
@@ -507,6 +629,12 @@ def main():
 
     log("CNBC: government curves for the other countries …")
     collected += from_cnbc(args.years, not args.no_history)
+
+    log("Taipei Exchange: Taiwan …")
+    try:
+        collected += from_tpex(db, args.years, not args.no_history)
+    except Exception as e:                                       # one country mustn't cost the others theirs
+        log(f"  Taiwan skipped: {type(e).__name__}: {e}")
 
     # FRED only fills a country CNBC had nothing for (its CSV download is often unreachable).
     have = {row["region"] for row, _ in collected}
