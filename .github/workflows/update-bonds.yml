@@ -2,7 +2,7 @@ name: Update bonds
 
 # Government bond yields for every country on the site (US, Switzerland, Germany,
 # UK, Japan, France, Italy, Spain, Netherlands, Canada, Australia, China, India,
-# South Korea, Brazil), plus five years of history for the charts.
+# South Korea, Taiwan, Brazil), plus five years of history for the charts.
 #
 # This is the same job that runs every hour inside "Update other markets"; it's
 # here on its own so you can run just the bonds whenever you like, from the
@@ -26,7 +26,7 @@ jobs:
     env:
       SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
       SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
-      # Optional. CNBC covers every country without it; FRED only fills gaps.
+      # Optional. CNBC covers every country but Taiwan (Taipei Exchange) without it; FRED only fills gaps.
       FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
     steps:
       - uses: actions/checkout@v5

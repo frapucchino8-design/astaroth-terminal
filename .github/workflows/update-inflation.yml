@@ -1,9 +1,9 @@
 name: Update inflation
 
-# Inflation for each of the 15 countries on Public > Government bonds: consumer
+# Inflation for each of the 16 countries on Public > Government bonds: consumer
 # prices against a year earlier, month by month, and core inflation (without food
-# and energy) where it's published. From the OECD, with the US also from the BLS.
-# No API key.
+# and energy) where it's published. From the OECD, with the US also from the BLS
+# and Taiwan from its statistics office (DGBAS). No API key.
 #
 # Countries publish once a month, at different times, so it checks every weekday
 # and saves whatever is newest. Saves into market_indicators, so

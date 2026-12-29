@@ -4,6 +4,10 @@ name: Update consumer debt
 # New York Fed's quarterly report), the chance people see of missing a payment (its
 # monthly survey), and the banks' losses, lending standards and loan rates (the
 # Federal Reserve, via FRED). No API key.
+# Then the same for Switzerland, the UK, Germany, France, Italy, Spain, the
+# Netherlands, Canada and Brazil, from their central banks and statistics offices,
+# and household debt against the economy in 43 countries (BIS). A source that
+# doesn't answer keeps its last figures; the log says which.
 #
 # The report comes out four times a year and the survey once a month, on no fixed day,
 # so it looks every weekday after they'd be out (11:00 in New York).
@@ -36,3 +40,6 @@ jobs:
       - run: pip install -r scripts/requirements.txt
       - name: Household debt, expectations and bank losses
         run: python scripts/update_consumer.py
+      - name: Household debt in other countries
+        if: ${{ !cancelled() }}
+        run: python scripts/update_consumer_world.py
