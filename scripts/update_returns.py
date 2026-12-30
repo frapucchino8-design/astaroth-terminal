@@ -61,6 +61,13 @@ WINDOWS = (("return_1m", 30), ("return_2m", 61), ("return_3m", 91),
 # rather than quietly measuring the wrong span.
 TOLERANCE_DAYS = 12
 
+# How much earlier than --stale-days something may already be done again
+LEEWAY_HOURS = 8
+
+# A close five times the one of the week before is, but for a handful of cases, a reverse split that Yahoo hasn't worked
+# into the older closes yet. Measured across it, a share that lost everything would show +1,900 % and a Sortino of 40.
+JUMP = 5
+
 # ---- Sharpe and Sortino ----
 RISK_ROW = "risk_ratios"
 RISK_CLASSES = {"stock", "reit", "etf", "pref", "crypto"}
@@ -98,7 +105,9 @@ def pick_rows(db, args):
     rows = [r for r in rows if r.get("price")]          # no price, no price change
     everything = {r["symbol"] for r in rows} if not filters else None
     if args.stale_days:
-        cutoff = time.time() - args.stale_days * 86400
+        # GitHub starts the nightly run when it has time, a few hours early or late. With a full day as the limit, a run
+        # 22 hours after the last one found next to nothing to do, and every second night was lost.
+        cutoff = time.time() - args.stale_days * 86400 + LEEWAY_HOURS * 3600
 
         def is_stale(r):
             ts = r.get("returns_updated_at")
@@ -115,7 +124,8 @@ def pick_rows(db, args):
 
 
 def closes_for(yf, rows):
-    """{symbol: (closes, closes with dividends put back in)}, each [(date, close)] oldest first. One download for the whole chunk."""
+    """{symbol: (closes, closes with dividends put back in, whether older ones were left out)}, the closes as [(date, close)]
+    oldest first. One download for the whole chunk."""
     out = {}
     ysyms = {r["symbol"]: yahoo_symbol(r["symbol"], r.get("region")) for r in rows}
     symbols = list(ysyms)
@@ -135,11 +145,12 @@ def closes_for(yf, rows):
                 if len(symbols) > 1:
                     continue
                 col = df
-            plain, full = points(col["Close"]), points(col["Adj Close"])
+            raw = points(col["Close"])
+            plain, full = since_jump(raw), since_jump(points(col["Adj Close"]))
         except (KeyError, ValueError):
             continue
-        if len(plain) >= 2:
-            out[s] = plain, full
+        if len(raw) >= 2:
+            out[s] = plain, full, len(plain) < len(raw)
     return out
 
 
@@ -155,6 +166,12 @@ def points(closes):
         if v > 0 and v == v:
             out.append((ts.date(), v))
     return out
+
+
+def since_jump(pts):
+    """The closes from the last jump on: the ones before it are on another scale."""
+    at = max((i for i in range(1, len(pts)) if pts[i][1] >= JUMP * pts[i - 1][1]), default=0)
+    return pts[at:]
 
 
 def monday(day):
@@ -306,6 +323,7 @@ def main():
     started = time.monotonic()
     today = dt.date.today()
     saved = skipped = 0
+    jumped = []
     rates, risk = cash_rates(yf), {}
     log("Cash rates now: " + (", ".join(f"{c} {v[-1][1]:.2f}%" for c, v in rates.items()) or "none, so no ratios this time"))
 
@@ -317,7 +335,7 @@ def main():
         by_symbol = closes_for(yf, chunk)
         batch = []
         for r in chunk:
-            pts, full = by_symbol.get(r["symbol"]) or (None, None)
+            pts, full, cut = by_symbol.get(r["symbol"]) or (None, None, False)
             if not pts:
                 skipped += 1
                 continue
@@ -329,6 +347,9 @@ def main():
                 skipped += 1
                 continue
             vals = returns_for(pts, price, today)
+            if cut:                                     # what an earlier run measured across the jump goes
+                vals = {**dict.fromkeys([c for c, _ in WINDOWS] + ["return_ytd"]), **vals}
+                jumped.append(r["symbol"])
             if not vals:
                 skipped += 1
                 continue
@@ -342,6 +363,8 @@ def main():
         time.sleep(args.sleep)
 
     log(f"Saved {saved} instruments, skipped {skipped}, in {time.monotonic() - started:.0f}s.")
+    if jumped:
+        log(f"Closes from before a jump left out for {len(jumped)}, most likely a reverse split.")
     if risk:
         save_risk(db, risk, everything, today)
     if saved:
