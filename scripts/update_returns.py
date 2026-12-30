@@ -1,4 +1,4 @@
-"""Fill the price-change columns the Price change screener uses.
+"""Fill the price-change columns the Price change screener uses, and work out the Sharpe and Sortino ratios.
 
 Price change over one, two, three and six months, since the start of the year,
 and over two and three years. The 1-year figure already exists as return_1y,
@@ -7,7 +7,26 @@ written by the price scripts, so this one leaves it alone.
 Everything comes from one bulk Yahoo call per chunk of tickers — weekly closes
 for the last four years — so a few thousand instruments take a couple of
 minutes, not hours. The end point of every window is the live `price` already in
-the database, so the figures agree with what the site shows.
+the database, so the figures agree with what the site shows. The price changes
+use the plain closes: dividends are not in them, as the site says.
+
+The same download carries the closes with every dividend put back in, and from
+those come the two ratios, over the last 52 and the last 156 full weeks:
+
+    Sharpe  = what it made above cash ÷ how much it swung
+    Sortino = what it made above cash ÷ how much it swung downwards
+
+both per year. Cash is what short-term government paper or overnight money paid
+at the time: 3-month Treasury bills for the dollar, SARON, €STR, SONIA and TONA
+for the franc, euro, pound and yen. They all go into one row of
+market_indicators, 'risk_ratios', which the website reads in one piece:
+
+    extra = { "v": "SPY 35 49 84 123|…" }    ticker, then Sharpe and Sortino over
+                                              one year and over three, times 100,
+                                              with "-" where there is none
+
+A run that stops early, or gets no answer for some, keeps what the row had for
+the others.
 
     python update_returns.py
     python update_returns.py --region US --chunk 150
@@ -19,7 +38,10 @@ column (the script checks and says so).
 Needs SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY, like the other scripts.
 """
 import argparse
+import csv
 import datetime as dt
+import io
+import math
 import re
 import sys
 import time
@@ -39,10 +61,20 @@ WINDOWS = (("return_1m", 30), ("return_2m", 61), ("return_3m", 91),
 # rather than quietly measuring the wrong span.
 TOLERANCE_DAYS = 12
 
+# ---- Sharpe and Sortino ----
+RISK_ROW = "risk_ratios"
+RISK_CLASSES = {"stock", "reit", "etf", "pref", "crypto"}
+RISK_WEEKS = (52, 156)
+# Something that hardly moves at all, like a fund of Treasury bills, gets no ratio: a hair's breadth of difference would
+# make it 3 or -3. This is the swing in a year it has to have, as a share.
+CALMEST = .0025
+# which of the Swiss National Bank's monthly money-market rates stands for cash in which currency
+SNB_RATES = {"CHF": "SARON", "EUR": "ESTR", "GBP": "SONIA", "JPY": "TONA"}
 
-def yahoo_symbol(s):
-    """Class shares are BRK.B in the database but BRK-B on Yahoo."""
-    return re.sub(r"^([A-Z]+)\.([A-Z])$", r"\1-\2", s)
+
+def yahoo_symbol(s, region="US"):
+    """Class shares are BRK.B in the database but BRK-B on Yahoo. Elsewhere the letter is the exchange: SHEL.L stays."""
+    return re.sub(r"^([A-Z]+)\.([A-Z])$", r"\1-\2", s) if (region or "US") == "US" else s
 
 
 def check_columns(db):
@@ -62,8 +94,9 @@ def pick_rows(db, args):
         filters["region"] = f"eq.{args.region}"
     if args.asset_class:
         filters["asset_class"] = f"eq.{args.asset_class}"
-    rows = db.select("symbol,region,price,returns_updated_at", filters, order="symbol")
+    rows = db.select("symbol,region,price,asset_class,currency,returns_updated_at", filters, order="symbol")
     rows = [r for r in rows if r.get("price")]          # no price, no price change
+    everything = {r["symbol"] for r in rows} if not filters else None
     if args.stale_days:
         cutoff = time.time() - args.stale_days * 86400
 
@@ -78,16 +111,17 @@ def pick_rows(db, args):
         rows = [r for r in rows if is_stale(r)]
     if args.limit:
         rows = rows[: args.limit]
-    return rows
+    return rows, everything
 
 
-def closes_for(yf, symbols):
-    """{symbol: [(date, close)] oldest first} — one download for the whole chunk."""
+def closes_for(yf, rows):
+    """{symbol: (closes, closes with dividends put back in)}, each [(date, close)] oldest first. One download for the whole chunk."""
     out = {}
-    ysyms = {s: yahoo_symbol(s) for s in symbols}
+    ysyms = {r["symbol"]: yahoo_symbol(r["symbol"], r.get("region")) for r in rows}
+    symbols = list(ysyms)
     try:
         df = yf.download(" ".join(ysyms.values()), period="4y", interval="1wk",
-                         progress=False, group_by="ticker", threads=True, auto_adjust=True)
+                         progress=False, group_by="ticker", threads=True, auto_adjust=False)
     except Exception as e:
         log(f"  download failed for {len(symbols)} tickers: {e}")
         return out
@@ -101,23 +135,124 @@ def closes_for(yf, symbols):
                 if len(symbols) > 1:
                     continue
                 col = df
-            closes = col["Close"]
-            if hasattr(closes, "columns"):          # single ticker, still a two-level frame
-                closes = closes.iloc[:, 0]
-            closes = closes.dropna()
+            plain, full = points(col["Close"]), points(col["Adj Close"])
         except (KeyError, ValueError):
             continue
-        pts = []
-        for ts, v in closes.items():
-            try:
-                v = float(v)
-            except (TypeError, ValueError):
-                continue
-            if v > 0 and v == v:
-                pts.append((ts.date(), v))
-        if len(pts) >= 2:
-            out[s] = pts
+        if len(plain) >= 2:
+            out[s] = plain, full
     return out
+
+
+def points(closes):
+    if hasattr(closes, "columns"):          # single ticker, still a two-level frame
+        closes = closes.iloc[:, 0]
+    out = []
+    for ts, v in closes.dropna().items():
+        try:
+            v = float(v)
+        except (TypeError, ValueError):
+            continue
+        if v > 0 and v == v:
+            out.append((ts.date(), v))
+    return out
+
+
+def monday(day):
+    return day - dt.timedelta(days=day.weekday())
+
+
+def cash_rates(yf):
+    """{currency: [(first day, percent a year)] oldest first}. A currency whose rate couldn't be read is left out."""
+    out = {}
+    try:
+        df = yf.download("^IRX", period="5y", interval="1wk", progress=False, auto_adjust=False)
+        # Treasury bills are quoted as a discount on what they pay back: 3.72 really pays 3.81
+        usd = [(d, 365 * v / (360 - .91 * v)) for d, v in points(df["Close"])]
+        if len(usd) > 150:
+            out["USD"] = usd
+    except Exception as e:
+        log(f"  no Treasury bill rates: {e}")
+    try:
+        import requests
+        since = dt.date.today() - dt.timedelta(days=5 * 365)
+        r = requests.get("https://data.snb.ch/api/cube/zimoma/data/csv/en", params={"fromDate": since.strftime("%Y-%m")}, timeout=60)
+        r.raise_for_status()
+        table = [x for x in csv.reader(io.StringIO(r.content.decode("utf-8-sig")), delimiter=";") if len(x) == 3 and re.match(r"\d{4}-\d\d$", x[0])]
+        for cur, key in SNB_RATES.items():
+            pts = [(dt.date(int(d[:4]), int(d[5:]), 1), float(v)) for d, k, v in table if k == key and v]
+            if len(pts) > 36:
+                out[cur] = sorted(pts)
+    except Exception as e:
+        log(f"  no rates from the Swiss National Bank: {e}")
+    return out
+
+
+def ratios(pts, weeks, cash, today):
+    """(Sharpe, Sortino) over that many full weeks up to the last one that's over, or None if it's too young or too calm."""
+    by_week = {}
+    for day, v in pts:
+        if monday(day) + dt.timedelta(days=5) <= today:
+            by_week[monday(day)] = v
+    first = monday(today - dt.timedelta(days=5)) - dt.timedelta(days=7 * weeks)
+    line = [(d, by_week[d]) for d in sorted(by_week) if d >= first]
+    if len(line) - 1 < weeks * .96:
+        return None
+    extra, at = [], 0
+    for (d0, v0), (d1, v1) in zip(line, line[1:]):
+        while at + 1 < len(cash) and cash[at + 1][0] <= d0:
+            at += 1
+        extra.append(v1 / v0 - 1 - cash[at][1] / 100 * (d1 - d0).days / 365)
+    n = len(extra)
+    mean = sum(extra) / n
+    swing = math.sqrt(sum((x - mean) ** 2 for x in extra) / (n - 1))
+    falls = math.sqrt(sum(min(x, 0) ** 2 for x in extra) / n)
+    year = math.sqrt(52)
+    if not math.isfinite(swing) or swing * year < CALMEST:
+        return None
+    sharpe = mean / swing * year
+    sortino = min(99.0, mean / falls * year) if falls > 0 else 99.0
+    return max(-99.0, sharpe), max(-99.0, sortino)
+
+
+def risk_text(pts, cur, rates, today):
+    """'35 49 84 123' for one instrument, or None when there's nothing to say about it."""
+    cur = "GBP" if cur in ("GBp", "GBX") else cur if cur in SNB_RATES else "USD"
+    if cur not in rates:
+        return False                                    # no rate for its money today: what the row had stays
+    got = [ratios(pts, w, rates[cur], today) for w in RISK_WEEKS]
+    if not any(got):
+        return None
+    return " ".join("- -" if g is None else f"{round(g[0] * 100)} {round(g[1] * 100)}" for g in got)
+
+
+def save_risk(db, new, everything, today):
+    """Puts the new ratios into the row, next to the ones of the instruments this run didn't get to."""
+    r = db.s.get(f"{db.url}/market_indicators", params={"select": "extra", "name": f"eq.{RISK_ROW}"}, timeout=60)
+    if r.status_code >= 300:
+        sys.exit(f"FATAL: couldn't read the ratios saved before ({r.status_code}), so nothing was changed: {r.text[:300]}")
+    was = ((r.json() or [{}])[0].get("extra") or {}).get("v") or ""
+    all_ = dict(x.split(" ", 1) for x in was.split("|") if " " in x)
+    before = len(all_)
+    for s, v in new.items():
+        if v is False or " " in s or "|" in s:
+            continue
+        if v is None:
+            all_.pop(s, None)
+        else:
+            all_[s] = v
+    if everything is not None:                          # gone from the database
+        all_ = {s: v for s, v in all_.items() if s in everything}
+    if not all_:
+        log("No ratios to save.")
+        return
+    friday = monday(today - dt.timedelta(days=5)) + dt.timedelta(days=4)
+    row = {"name": RISK_ROW, "score": len(all_), "rating": friday.isoformat(), "as_of": now_iso(), "updated_at": now_iso(),
+           "extra": {"to": friday.isoformat(), "v": "|".join(f"{s} {all_[s]}" for s in sorted(all_))}}
+    r = db.s.post(f"{db.url}/market_indicators?on_conflict=name", json=[row],
+                  headers={"Prefer": "resolution=merge-duplicates,return=minimal"}, timeout=60)
+    if r.status_code >= 300:
+        sys.exit(f"FATAL: couldn't save the ratios ({r.status_code}): {r.text[:300]}")
+    log(f"Saved the Sharpe and Sortino ratios of {len(all_)} instruments up to {friday} ({before} before, {sum(1 for v in new.values() if v)} worked out now).")
 
 
 def close_near(pts, target):
@@ -163,7 +298,7 @@ def main():
 
     db = Supabase()
     check_columns(db)
-    rows = pick_rows(db, args)
+    rows, everything = pick_rows(db, args)
     log(f"{len(rows)} instruments to update.")
     if not rows:
         return
@@ -171,19 +306,23 @@ def main():
     started = time.monotonic()
     today = dt.date.today()
     saved = skipped = 0
+    rates, risk = cash_rates(yf), {}
+    log("Cash rates now: " + (", ".join(f"{c} {v[-1][1]:.2f}%" for c, v in rates.items()) or "none, so no ratios this time"))
 
     for i in range(0, len(rows), max(1, args.chunk)):
         if args.deadline and (time.monotonic() - started) > args.deadline:
             log(f"  deadline reached after {i}/{len(rows)}")
             break
         chunk = rows[i: i + args.chunk]
-        by_symbol = closes_for(yf, [r["symbol"] for r in chunk])
+        by_symbol = closes_for(yf, chunk)
         batch = []
         for r in chunk:
-            pts = by_symbol.get(r["symbol"])
+            pts, full = by_symbol.get(r["symbol"]) or (None, None)
             if not pts:
                 skipped += 1
                 continue
+            if (r.get("asset_class") or "stock") in RISK_CLASSES:
+                risk[r["symbol"]] = risk_text(full, r.get("currency"), rates, today)
             try:
                 price = float(r["price"])
             except (TypeError, ValueError):
@@ -203,6 +342,8 @@ def main():
         time.sleep(args.sleep)
 
     log(f"Saved {saved} instruments, skipped {skipped}, in {time.monotonic() - started:.0f}s.")
+    if risk:
+        save_risk(db, risk, everything, today)
     if saved:
         log("The Price change screener on the site picks this up on the next page load.")
 
